@@ -165,6 +165,8 @@ def launch(drawing, directory=None, executable=None, template=None):
     original = fingerprint(drawing)
     if original["version"].encode() not in FORMATS:
         raise ValueError("DWG_FORMAT_NOT_QUALIFIED")
+    if directory.exists():
+        raise ValueError("JOB_IPC_DIR_EXISTS")
     directory.mkdir(exist_ok=False, parents=True)
     prepared = control(directory, "prepare", {"drawing": str(drawing)}, LISP_DIR)
     record = dict(
