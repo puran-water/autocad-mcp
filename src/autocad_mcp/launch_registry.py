@@ -149,8 +149,10 @@ def mark(pid: int, ipc_dir, state: str) -> None:
 
 
 def instances() -> list[dict]:
-    """Recorded launches still marked launched, each with whether that exact process is alive."""
+    """Recorded launches still marked launched, each with whether that exact process is alive.
+    One found gone is reported once (alive false) and then marked exited."""
     rows = []
+    gone = []
     for entry in _load()["instances"]:
         if entry.get("state") != "launched":
             continue
@@ -161,4 +163,8 @@ def instances() -> list[dict]:
             continue
         alive = bool(identity) and identity["created"] == entry["created"]
         rows.append(dict(entry, alive=alive))
+        if not alive:
+            gone.append(entry)
+    for entry in gone:
+        mark(entry["pid"], entry["ipc_dir"], "exited")
     return rows

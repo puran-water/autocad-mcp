@@ -86,6 +86,8 @@ HOUSE_TEMPLATE_RULE = (
     "a new drawing is an exclusive byte copy and never overwrites an existing file"
 )
 OPEN_STARTUP_TIMEOUT_S = 180
+#: LT can take well over 10 s to exit after WM_CLOSE (licence check-in, add-ins).
+CLOSE_EXIT_WAIT_S = 60
 
 
 def default_executable():
@@ -241,6 +243,7 @@ async def manage(data):
     """Launch/attach one document without switching a live Lisp context."""
     import asyncio
     import os
+    import time
     from autocad_mcp import client, config
     from autocad_mcp.backends import file_ipc
     from autocad_mcp.desktop import inspect_pending, ipc_lease, observe as desktop_observe
@@ -279,7 +282,7 @@ async def manage(data):
                 desktop=desktop_observe(hwnd) if hwnd else None,
             ),
         )
-    if not hwnd:
+    if not hwnd and not (action == "close" and record.get("state") == "close_requested"):
         raise RuntimeError("JOB_AUTOCAD_WINDOW_MISSING")
     if action == "attach":
         async with client._init_lock:
@@ -320,50 +323,81 @@ async def manage(data):
         import win32event
         import win32con
         from autocad_mcp.native_save import save_current
-
         from autocad_mcp import launch_registry
 
         launch_registry.owned(record)  # never a process this server did not launch
-        backend = client._backend
-        if (
-            not backend
-            or backend.name != "file_ipc"
-            or backend._ipc_dir != directory
-            or backend._hwnd != hwnd
-        ):
-            await manage(dict(action="attach", path=data["path"]))
+        exit_wait_s = max(1.0, min(300.0, float(data.get("exit_wait_s", CLOSE_EXIT_WAIT_S))))
+        if record.get("state") == "close_requested":
+            # A prior close saved, stopped the worker and posted WM_CLOSE: resume from that record.
+            if state.get("state") != "stopped":
+                raise RuntimeError("JOB_CLOSE_RESUME_REQUIRES_STOPPED_WORKER")
+            if fingerprint(record["drawing"])["sha256"] != record["final_save"]["file"]["sha256"]:
+                raise RuntimeError("JOB_DRAWING_CHANGED_SINCE_CLOSE_SAVE")
+        else:
             backend = client._backend
-        saved = await save_current(backend, expected=record["drawing"])
-        if not saved.ok:
-            return saved.to_dict()
-        token = backend._worker_session
-        with ipc_lease(directory):
-            request_stop(directory, token)
-        for _ in range(100):
-            state = observe(directory, token)
-            if state.get("state") == "stopped":
-                break
-            await asyncio.sleep(0.05)
-        if state.get("state") != "stopped" or state.get("dbmod") != 0:
-            raise RuntimeError("JOB_CLOSE_REQUIRES_STOPPED_CLEAN_DOCUMENT")
-        handle = win32api.OpenProcess(win32con.SYNCHRONIZE, False, record["pid"])
-        try:
-            win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
-            for _ in range(200):
-                if win32event.WaitForSingleObject(handle, 0) == win32con.WAIT_OBJECT_0:
-                    record["state"] = "closed_clean"
-                    record["final_save"] = saved.to_dict()
-                    publish(directory / "job.json", record)
-                    launch_registry.mark(record["pid"], record["ipc_dir"], "closed_clean")
-                    client._backend = None
-                    return dict(ok=True, payload=record)
+            if (
+                not backend
+                or backend.name != "file_ipc"
+                or backend._ipc_dir != directory
+                or backend._hwnd != hwnd
+            ):
+                await manage(dict(action="attach", path=data["path"]))
+                backend = client._backend
+            saved = await save_current(backend, expected=record["drawing"])
+            if not saved.ok:
+                return saved.to_dict()
+            token = backend._worker_session
+            with ipc_lease(directory):
+                request_stop(directory, token)
+            for _ in range(100):
+                state = observe(directory, token)
+                if state.get("state") == "stopped":
+                    break
                 await asyncio.sleep(0.05)
-            return dict(
-                ok=False, error="JOB_CLOSE_PENDING_INSPECT_DESKTOP", payload=saved.to_dict()
-            )
+            if state.get("state") != "stopped" or state.get("dbmod") != 0:
+                raise RuntimeError("JOB_CLOSE_REQUIRES_STOPPED_CLEAN_DOCUMENT")
+            record.update(state="close_requested", final_save=saved.to_dict()["payload"])
+            publish(directory / "job.json", record)
+            client._backend = None
+            win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+        handle = win32api.OpenProcess(
+            win32con.SYNCHRONIZE | win32con.PROCESS_TERMINATE, False, record["pid"]
+        )
+        try:
+            deadline = time.monotonic() + exit_wait_s
+            while time.monotonic() < deadline:
+                if win32event.WaitForSingleObject(handle, 0) == win32con.WAIT_OBJECT_0:
+                    return _closed(record, directory, "closed_clean")
+                await asyncio.sleep(0.25)
+            if not data.get("terminate_if_clean"):
+                return dict(
+                    ok=False,
+                    error="JOB_CLOSE_PENDING_INSPECT_DESKTOP; the drawing is saved and the worker "
+                    "stopped: observe the job, or close again with terminate_if_clean",
+                    payload=dict(job=data["path"], pid=record["pid"], final_save=record["final_save"]),
+                )
+            # Saved (final_save), worker stopped with DBMOD 0, drawing unchanged on disk and the
+            # exact owned process re-verified: ending it discards nothing.
+            if fingerprint(record["drawing"])["sha256"] != record["final_save"]["file"]["sha256"]:
+                raise RuntimeError("JOB_DRAWING_CHANGED_SINCE_CLOSE_SAVE")
+            launch_registry.owned(record)
+            win32api.TerminateProcess(handle, 1)
+            if win32event.WaitForSingleObject(handle, 10000) != win32con.WAIT_OBJECT_0:
+                return dict(ok=False, error="JOB_TERMINATE_PENDING", payload=dict(pid=record["pid"]))
+            return _closed(record, directory, "terminated_after_clean_save")
         finally:
             handle.Close()
     raise ValueError("UNKNOWN_JOB_ACTION")
+
+
+def _closed(record, directory, state):
+    from autocad_mcp import client, launch_registry
+
+    record["state"] = state
+    publish(directory / "job.json", record)
+    launch_registry.mark(record["pid"], record["ipc_dir"], state)
+    client._backend = None
+    return dict(ok=True, payload=record)
 
 
 async def open_job(data):

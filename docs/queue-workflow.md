@@ -39,7 +39,12 @@ startup that outlasts the wait returns `JOB_STARTUP_PENDING` with the job path; 
 is never relaunched. Every launch is recorded (PID, process creation time, image)
 in `%LOCALAPPDATA%/autocad-mcp/launched-jobs.json`; `close` acts only on a recorded
 PID whose live process still matches, attaching first when needed, so a user's own
-AutoCAD or a reused PID is refused. `system.job list` and `system.status`
+AutoCAD or a reused PID is refused. It records `close_requested` with the final save
+before WM_CLOSE and waits up to `exit_wait_s` (60 s) for the exit. A process still
+running afterwards (observed: LT 2027 not signed in, frame disabled) is reported; a
+repeated close resumes from that record, and with `terminate_if_clean: true` ends
+that exact owned process only when the worker stopped with DBMOD 0 and the DWG on
+disk still has the final save's SHA-256. `system.job list` and `system.status`
 (`launched_jobs`) report the owned processes, even when no AutoCAD window is found.
 
 ## Recovery and cadence
