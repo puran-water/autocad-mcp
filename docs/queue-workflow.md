@@ -29,6 +29,19 @@ until attach. Closing saves, stops the worker, checks DBMOD=0, and sends WM_CLOS
 that exact PID/window. It never confirms discard prompts. A process that remains
 open is reported for inspection. Existing user windows are not job targets.
 
+`system.job open` does launch, wait, attach and a dispatcher ping in one call:
+`{action: "open", drawing, template?, ipc_dir?, executable?, timeout_s?}`. A
+`template` (absolute .dwt/.dwg, or `"house"` = `$AUTOCAD_MCP_HOUSE_TEMPLATE`, else
+LT's metric `acadltiso.dwt`) creates `drawing` as an exclusive copy and never
+overwrites. `ipc_dir` defaults to a fresh `<IPC root>/acad-jobs/<stamp>-<pid>-<stem>`
+and `executable` to `$AUTOCAD_MCP_ACADLT` or the newest installed `acadlt.exe`. A
+startup that outlasts the wait returns `JOB_STARTUP_PENDING` with the job path; it
+is never relaunched. Every launch is recorded (PID, process creation time, image)
+in `%LOCALAPPDATA%/autocad-mcp/launched-jobs.json`; `close` acts only on a recorded
+PID whose live process still matches, attaching first when needed, so a user's own
+AutoCAD or a reused PID is refused. `system.job list` and `system.status`
+(`launched_jobs`) report the owned processes, even when no AutoCAD window is found.
+
 ## Recovery and cadence
 
 All native requests use an OS lease plus an asynchronous lock. A request is atomically

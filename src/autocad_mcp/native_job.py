@@ -77,10 +77,83 @@ def exclusive_read_check(path):
         handle.Close()
 
 
-def launch(drawing, directory, executable):
+HOUSE_TEMPLATE_ENV = "AUTOCAD_MCP_HOUSE_TEMPLATE"
+EXECUTABLE_ENV = "AUTOCAD_MCP_ACADLT"
+#: `template: "house"` resolves to $AUTOCAD_MCP_HOUSE_TEMPLATE, else AutoCAD LT's own metric
+#: acadltiso.dwt in the user's template folder; the answer names which one was used.
+HOUSE_TEMPLATE_RULE = (
+    "template 'house' = $AUTOCAD_MCP_HOUSE_TEMPLATE, else AutoCAD LT's metric acadltiso.dwt; "
+    "a new drawing is an exclusive byte copy and never overwrites an existing file"
+)
+OPEN_STARTUP_TIMEOUT_S = 180
+
+
+def default_executable():
+    """$AUTOCAD_MCP_ACADLT, else the newest C:/Program Files/Autodesk/AutoCAD LT */acadlt.exe."""
+    import os
+
+    if os.environ.get(EXECUTABLE_ENV):
+        return Path(os.environ[EXECUTABLE_ENV])
+    found = sorted(Path("C:/Program Files/Autodesk").glob("AutoCAD LT */acadlt.exe"))
+    if not found:
+        raise ValueError("AUTOCAD_LT_EXECUTABLE_NOT_FOUND; pass data.executable")
+    return found[-1]
+
+
+def default_ipc_dir(drawing):
+    """A fresh private job directory under the server's IPC root, never a shared one."""
+    import os
+    import re
+    import time
+    from autocad_mcp.config import IPC_DIR
+
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "-", Path(drawing.replace("\\", "/")).stem)[:40] or "drawing"
+    return Path(IPC_DIR) / "acad-jobs" / f"{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}-{stem}"
+
+
+def resolve_template(template):
+    import os
+
+    if template != "house":
+        return Path(template), "explicit"
+    if os.environ.get(HOUSE_TEMPLATE_ENV):
+        return Path(os.environ[HOUSE_TEMPLATE_ENV]), HOUSE_TEMPLATE_ENV
+    base = Path(os.environ.get("LOCALAPPDATA", "")) / "Autodesk"
+    found = sorted(base.glob("AutoCAD LT */R*/*/Template/acadltiso.dwt"))
+    if not found:
+        raise ValueError("HOUSE_TEMPLATE_NOT_FOUND; set AUTOCAD_MCP_HOUSE_TEMPLATE or pass a template path")
+    return found[-1], "autocad_lt_default_acadltiso"
+
+
+def create_from_template(template, drawing):
+    """Write a new DWG as an exclusive copy of a .dwt/.dwg template; never overwrite."""
+    import shutil
+
+    normalize_drawing(drawing)
+    target = Path(drawing)
+    source, origin = resolve_template(template)
+    if not source.is_absolute() or source.suffix.lower() not in (".dwt", ".dwg"):
+        raise ValueError("TEMPLATE_REQUIRES_ABSOLUTE_DWT_OR_DWG")
+    if not source.is_file():
+        raise ValueError("TEMPLATE_NOT_FOUND")
+    with source.open("rb") as stream:
+        if stream.read(6) not in FORMATS:
+            raise ValueError("TEMPLATE_DWG_FORMAT_NOT_QUALIFIED")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with source.open("rb") as src, target.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+    except FileExistsError:
+        raise ValueError("DRAWING_EXISTS; a template never overwrites a drawing") from None
+    return dict(template=str(source), template_source=origin, created=str(target))
+
+
+def launch(drawing, directory=None, executable=None, template=None):
     require_unchanged()
+    created = create_from_template(template, drawing) if template else None
     drawing = Path(normalize_drawing(drawing))
-    directory, executable = Path(directory), Path(executable)
+    directory = Path(directory) if directory else default_ipc_dir(str(drawing))
+    executable = Path(executable) if executable else default_executable()
     if not directory.is_absolute() or not executable.is_absolute():
         raise ValueError("ABSOLUTE_JOB_PATHS_REQUIRED")
     if not executable.is_file() or executable.name.lower() != "acadlt.exe":
@@ -121,6 +194,17 @@ def launch(drawing, directory, executable):
         AUTOCAD_MCP_PID=str(pid),
         PYTHONPATH=str(Path(__file__).resolve().parents[1]),
     )
+    if created:
+        record["created_from_template"] = created
+    try:
+        from autocad_mcp import launch_registry
+
+        record["owned"] = launch_registry.record_launch(
+            record, launch_registry.process_identity(pid)
+        )
+    except Exception as exc:
+        # The process runs but is unrecorded: close will refuse it. Report, never relaunch.
+        record["registry_error"] = str(exc)
     publish(directory / "job.json", record)
     return record
 
@@ -130,7 +214,7 @@ def main():
     parser.add_argument("request", type=Path)
     args = parser.parse_args()
     value = json.loads(args.request.read_text())
-    print(json.dumps(launch(value["drawing"], value["ipc_dir"], value["executable"])))
+    print(json.dumps(launch(value["drawing"], value.get("ipc_dir"), value.get("executable"), value.get("template"))))
 
 
 if __name__ == "__main__":
@@ -165,7 +249,18 @@ async def manage(data):
     require_unchanged()
     action = data.get("action", "observe")
     if action == "launch":
-        return dict(ok=True, payload=launch(data["drawing"], data["ipc_dir"], data["executable"]))
+        return dict(
+            ok=True,
+            payload=launch(
+                data["drawing"], data.get("ipc_dir"), data.get("executable"), data.get("template")
+            ),
+        )
+    if action == "open":
+        return await open_job(data)
+    if action == "list":
+        from autocad_mcp import launch_registry
+
+        return dict(ok=True, payload=dict(instances=launch_registry.instances()))
     record = read_job(data["path"])
     directory = Path(record["ipc_dir"])
     hwnd = file_ipc.find_autocad_window(record["pid"])
@@ -226,6 +321,9 @@ async def manage(data):
         import win32con
         from autocad_mcp.native_save import save_current
 
+        from autocad_mcp import launch_registry
+
+        launch_registry.owned(record)  # never a process this server did not launch
         backend = client._backend
         if (
             not backend
@@ -233,7 +331,8 @@ async def manage(data):
             or backend._ipc_dir != directory
             or backend._hwnd != hwnd
         ):
-            raise RuntimeError("ATTACH_JOB_BEFORE_CLOSE")
+            await manage(dict(action="attach", path=data["path"]))
+            backend = client._backend
         saved = await save_current(backend, expected=record["drawing"])
         if not saved.ok:
             return saved.to_dict()
@@ -255,6 +354,7 @@ async def manage(data):
                     record["state"] = "closed_clean"
                     record["final_save"] = saved.to_dict()
                     publish(directory / "job.json", record)
+                    launch_registry.mark(record["pid"], record["ipc_dir"], "closed_clean")
                     client._backend = None
                     return dict(ok=True, payload=record)
                 await asyncio.sleep(0.05)
@@ -264,3 +364,60 @@ async def manage(data):
         finally:
             handle.Close()
     raise ValueError("UNKNOWN_JOB_ACTION")
+
+
+async def open_job(data):
+    """Launch an owned LT process on one drawing (an existing DWG, or a new one from a
+    template), wait for its native worker, attach and ping the dispatcher. One document per
+    process: a second drawing is a second job, never an in-process document switch.
+    A startup that outlasts the wait is reported with its job path; it is never relaunched."""
+    import asyncio
+    import time
+    from autocad_mcp import client
+    from autocad_mcp.backends import file_ipc
+    from autocad_mcp.desktop import observe as desktop_observe
+    from autocad_mcp.worker import observe
+
+    record = launch(
+        data["drawing"], data.get("ipc_dir"), data.get("executable"), data.get("template")
+    )
+    directory = Path(record["ipc_dir"])
+    path = directory / "job.json"
+    token = record["session"]["session"]
+    timeout = float(data.get("timeout_s", OPEN_STARTUP_TIMEOUT_S))
+    deadline = time.monotonic() + max(10.0, min(600.0, timeout))
+    state = observe(directory, token)
+    while state.get("state") != "idle" and time.monotonic() < deadline:
+        await asyncio.sleep(1.0)
+        state = observe(directory, token)
+    if state.get("state") != "idle":
+        hwnd = file_ipc.find_autocad_window(record["pid"])
+        return dict(
+            ok=False,
+            error="JOB_STARTUP_PENDING; observe this job.json, inspect the PID for a dialog, never launch again",
+            payload=dict(
+                job=str(path),
+                pid=record["pid"],
+                ipc_dir=str(directory),
+                worker=state,
+                desktop=desktop_observe(hwnd) if hwnd else None,
+            ),
+        )
+    attached = await manage(dict(action="attach", path=str(path)))
+    ping = await client._backend._dispatch("ping", {}, timeout=10.0)
+    return dict(
+        ok=bool(ping.ok),
+        error=None if ping.ok else ping.error,
+        payload=dict(
+            job=str(path),
+            pid=record["pid"],
+            ipc_dir=str(directory),
+            drawing=record["drawing"],
+            created_from_template=record.get("created_from_template"),
+            owned=record.get("owned"),
+            registry_error=record.get("registry_error"),
+            attached=attached["payload"],
+            worker=state,
+            dispatcher_ping=ping.payload,
+        ),
+    )
