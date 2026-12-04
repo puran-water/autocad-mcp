@@ -322,7 +322,7 @@ Screenshots use `PrintWindow` (Win32) for the File IPC backend — works even wh
 
 `status`, `health`, `get_backend`, `runtime`, `init`, `execute_lisp`
 
-> `execute_lisp` runs arbitrary AutoLISP code (File IPC only). Pass `data: {code: "(+ 1 2)"}`. This turns the server into an extensible automation platform — any valid AutoLISP expression can be executed.
+> `execute_lisp` runs arbitrary AutoLISP code (File IPC only). Pass `data: {code: "(+ 1 2)"}`. This turns the server into an extensible automation platform — any valid AutoLISP expression can be executed. A result string that starts with `ERROR:` (a wrapper such as `c:run` returning its caught error) fails the call: `ok: false`, `error: "LISP_RESULT_ERROR: <message>"`, the original string in `payload.result`; the code ran and may have partly applied, so read back before any retry. Every other result is returned unchanged.
 
 ## Architecture
 

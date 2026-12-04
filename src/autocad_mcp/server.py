@@ -13,6 +13,7 @@ from autocad_mcp.client import (
     _json,
     _safe,
     add_screenshot_if_available,
+    lisp_result_failure,
     get_backend,
 )
 
@@ -510,6 +511,8 @@ async def system(
                       on a PID this server launched. No keyboard input.
       acknowledge   — Acknowledge reconciled completion or proven v2 cancellation. data: {request_id}
       execute_lisp  — Execute arbitrary AutoLISP code (File IPC only). data: {code}
+                      A result string starting "ERROR:" (a wrapper's caught error) fails the call:
+                      ok:false, error LISP_RESULT_ERROR, the string kept in payload.result.
 
     revision/execute_lisp accept data.screenshot_path (new absolute PNG); saved evidence
     includes bytes/hash. include_screenshot also attaches the image. No mutation retry.
@@ -606,7 +609,7 @@ async def system(
         backend = await get_backend()
         if not data.get("code"):
             return _json({"error": "data.code is required"})
-        result = await backend.execute_lisp(data["code"])
+        result = lisp_result_failure(await backend.execute_lisp(data["code"]))
         return await add_screenshot_if_available(result, include_screenshot, screenshot_path)
     else:
         return _json({"error": f"Unknown system operation: {operation}"})
