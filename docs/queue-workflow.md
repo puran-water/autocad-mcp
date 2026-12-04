@@ -27,7 +27,14 @@ busy/read-only drawings before launching, and native WRITESTAT is checked again.
 Use `system.job` launch, observe, attach and close. Native initialization is deferred
 until attach. Closing saves, stops the worker, checks DBMOD=0, and sends WM_CLOSE to
 that exact PID/window. It never confirms discard prompts. A process that remains
-open is reported for inspection. Existing user windows are not job targets.
+open is reported for inspection. Existing user windows are not job targets. When the
+job's worker has already stopped (for example `REQUEST_FAILED_RECONCILE_REQUIRED`),
+close skips the save only if the readings `job observe` returns show the job's
+drawing clean: the stopped heartbeat for this session and drawing has integer DBMOD 0
+and no request id, and there is no `pcad-pending.json`. It records `close_requested`
+with `close_without_save` (heartbeat and DWG SHA-256) and sends the same WM_CLOSE.
+DBMOD non-zero, a pending request, an unreadable reading or another drawing refuses
+by name (`JOB_CLOSE_STOPPED_WORKER_*`; `native_job.STOPPED_CLEAN_CLOSE_RULE`).
 
 `system.job open` does launch, wait, attach and a dispatcher ping in one call:
 `{action: "open", drawing, template?, ipc_dir?, executable?, timeout_s?}`. A
@@ -44,7 +51,7 @@ before WM_CLOSE and waits up to `exit_wait_s` (60 s) for the exit. A process sti
 running afterwards (observed: LT 2027 not signed in, frame disabled) is reported; a
 repeated close resumes from that record, and with `terminate_if_clean: true` ends
 that exact owned process only when the worker stopped with DBMOD 0 and the DWG on
-disk still has the final save's SHA-256. `system.job list` and `system.status`
+disk still has the final save's (or `close_without_save`'s) SHA-256. `system.job list` and `system.status`
 (`launched_jobs`) report the owned processes, even when no AutoCAD window is found.
 
 ## Recovery and cadence

@@ -508,7 +508,8 @@ async def system(
                       process, waits for its worker, attaches and pings; template (.dwt/.dwg path or "house")
                       creates drawing, never overwriting. launch: same fields, no wait. list: owned processes.
                       observe/attach/close: {action, path: absolute job.json}. close saves first and acts only
-                      on a PID this server launched. No keyboard input.
+                      on a PID this server launched; a worker already stopped closes without a save only when
+                      observe shows DBMOD 0 and no pending request, else refuses by name. No keyboard input.
       acknowledge   — Acknowledge reconciled completion or proven v2 cancellation. data: {request_id}
       execute_lisp  — Execute arbitrary AutoLISP code (File IPC only). data: {code}
                       A result string starting "ERROR:" (a wrapper's caught error) fails the call:
