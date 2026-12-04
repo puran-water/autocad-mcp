@@ -8,6 +8,11 @@ import ezdxf
 import structlog
 
 from autocad_mcp.backends.base import AutoCADBackend, BackendCapabilities, CommandResult
+from autocad_mcp.backends.entity_geometry import (
+    hatch_geometry,
+    polyline3d_length,
+    polyline_length_area,
+)
 from autocad_mcp.screenshot import MatplotlibScreenshotProvider
 
 log = structlog.get_logger()
@@ -209,6 +214,17 @@ class EzdxfBackend(AutoCADBackend):
             elif e.dxftype() == "CIRCLE":
                 info["center"] = list(e.dxf.center)[:2]
                 info["radius"] = e.dxf.radius
+            elif e.dxftype() == "LWPOLYLINE":
+                xyb = list(e.get_points(format="xyb"))
+                points = [[float(x), float(y)] for x, y, _ in xyb]
+                bulges = [float(b) for _, _, b in xyb]
+                closed = bool(e.closed)
+                length, area = polyline_length_area(points, bulges, closed)
+                info.update(points=points, bulges=bulges, closed=closed, length=length, area=area)
+            elif e.dxftype() == "POLYLINE":
+                info.update(self._heavy_polyline_geometry(e))
+            elif e.dxftype() == "HATCH":
+                info.update(hatch_geometry(e))
             return CommandResult(ok=True, payload=info)
         except Exception as ex:
             return CommandResult(ok=False, error=str(ex))
@@ -743,6 +759,34 @@ class EzdxfBackend(AutoCADBackend):
         return CommandResult(ok=False, error="Screenshot render failed")
 
     # --- Helpers ---
+
+    @staticmethod
+    def _heavy_polyline_geometry(e) -> dict:
+        """Points, length and area of a POLYLINE entity (2D with bulges, or 3D)."""
+        if e.is_poly_face_mesh or e.is_polygon_mesh:
+            return {
+                "unsupported": True,
+                "reason": "polyface or polygon mesh: no polyline length or area",
+            }
+        closed = bool(e.is_closed)
+        vertices = [
+            v for v in e.vertices
+            if not v.dxf.flags & ezdxf.const.VTX_SPLINE_FRAME_CONTROL_POINT
+        ]
+        if e.is_3d_polyline:
+            points = [[float(c) for c in v.dxf.location] for v in vertices]
+            return {
+                "points": points,
+                "closed": closed,
+                "length": polyline3d_length(points, closed),
+                "area": None,
+                "area_note": "not applicable to a 3D polyline",
+            }
+        points = [[float(v.dxf.location[0]), float(v.dxf.location[1])] for v in vertices]
+        bulges = [float(v.dxf.get("bulge", 0.0)) for v in vertices]
+        length, area = polyline_length_area(points, bulges, closed)
+        return {"points": points, "bulges": bulges, "closed": closed,
+                "length": length, "area": area}
 
     @staticmethod
     def _color_to_int(color: str | int) -> int:

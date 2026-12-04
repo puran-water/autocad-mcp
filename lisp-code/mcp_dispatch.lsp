@@ -218,6 +218,222 @@
 )
 
 ;; -----------------------------------------------------------------------
+;; Geometry helpers for entity-get (LWPOLYLINE/POLYLINE/HATCH)
+;; Bulged segments are circular arcs: arc length, and the circular segment
+;; between chord and arc in the area. Length and area come from AutoCAD's
+;; own curve/Area properties when they answer; otherwise they are computed
+;; from the vertices and bulges (DXF 42), as the ezdxf backend does.
+;; -----------------------------------------------------------------------
+
+(defun mcp-assoc-all (key alist / result pair)
+  "Return list of cdr values for every entry in alist whose car matches key,
+   in original order. Needed because LWPOLYLINE stores one group-10 entry per
+   vertex, and plain (assoc) only ever returns the first match."
+  (setq result '())
+  (foreach pair alist
+    (if (= (car pair) key)
+      (setq result (cons (cdr pair) result))
+    )
+  )
+  (reverse result)
+)
+
+(defun mcp-safe-number (fn args / r)
+  "Apply fn to args; the number it returns, or nil on any error."
+  (setq r (vl-catch-all-apply fn args))
+  (if (and (not (vl-catch-all-error-p r)) (numberp r)) r nil)
+)
+
+(defun mcp-native-length (ent / end-param)
+  "Curve length from AutoCAD (vlax-curve), nil when unavailable."
+  (vl-catch-all-apply 'vl-load-com nil)
+  (setq end-param (mcp-safe-number 'vlax-curve-getEndParam (list ent)))
+  (if end-param (mcp-safe-number 'vlax-curve-getDistAtParam (list ent end-param)) nil)
+)
+
+(defun mcp-native-area (ent / obj)
+  "Area property from AutoCAD (net of islands for a HATCH), nil when unavailable."
+  (vl-catch-all-apply 'vl-load-com nil)
+  (setq obj (vl-catch-all-apply 'vlax-ename->vla-object (list ent)))
+  (if (vl-catch-all-error-p obj) nil (mcp-safe-number 'vla-get-Area (list obj)))
+)
+
+(defun mcp-bulge-segment (p1 p2 b / chord theta radius seg)
+  "(length signed-area-term) of the segment p1 -> p2 with bulge b."
+  (setq chord (distance (list (car p1) (cadr p1) 0.0) (list (car p2) (cadr p2) 0.0)))
+  (if (or (null b) (equal b 0.0 1e-12) (equal chord 0.0 1e-12))
+    (list chord 0.0)
+    (progn
+      (setq theta (* 4.0 (atan (abs b))))
+      (setq radius (/ chord (* 2.0 (sin (/ theta 2.0)))))
+      (setq seg (* 0.5 radius radius (- theta (sin theta))))
+      (list (* radius theta) (if (< b 0) (- seg) seg))
+    )
+  )
+)
+
+(defun mcp-polyline-geometry (pts bulges closed / n i stop p1 p2 seg len sum)
+  "(length area) of a 2D polyline honouring bulges; area is nil when open.
+   A closed polyline includes its closing segment (last vertex's bulge)."
+  (setq n (length pts) len 0.0 sum 0.0 i 0)
+  (setq stop (if closed n (1- n)))
+  (while (< i stop)
+    (setq p1 (nth i pts) p2 (nth (rem (1+ i) n) pts))
+    (setq seg (mcp-bulge-segment p1 p2 (nth i bulges)))
+    (setq len (+ len (car seg)))
+    (setq sum (+ sum (* 0.5 (- (* (car p1) (cadr p2)) (* (car p2) (cadr p1)))) (cadr seg)))
+    (setq i (1+ i))
+  )
+  (list len (if closed (abs sum) nil))
+)
+
+(defun mcp-polyline3d-length (pts closed / n i stop total)
+  "Straight-segment length of a 3D polyline."
+  (setq n (length pts) total 0.0 i 0)
+  (setq stop (if closed n (1- n)))
+  (while (< i stop)
+    (setq total (+ total (distance (nth i pts) (nth (rem (1+ i) n) pts))))
+    (setq i (1+ i))
+  )
+  total
+)
+
+(defun mcp-num-json (x)
+  "A number as JSON, or null."
+  (if x (rtos x 2 6) "null")
+)
+
+(defun mcp-points-to-json (pts / s first pt)
+  "Format a list of (x y [z]) points as a JSON array of [x,y] pairs."
+  (setq s "[" first T)
+  (foreach pt pts
+    (if (not first) (setq s (strcat s ",")))
+    (setq first nil)
+    (setq s (strcat s "[" (rtos (car pt) 2 6) "," (rtos (cadr pt) 2 6) "]"))
+  )
+  (strcat s "]")
+)
+
+(defun mcp-points3-to-json (pts / s first pt)
+  "Format a list of (x y z) points as a JSON array of [x,y,z] triples."
+  (setq s "[" first T)
+  (foreach pt pts
+    (if (not first) (setq s (strcat s ",")))
+    (setq first nil)
+    (setq s (strcat s "[" (rtos (car pt) 2 6) "," (rtos (cadr pt) 2 6) ","
+                    (rtos (if (caddr pt) (caddr pt) 0.0) 2 6) "]"))
+  )
+  (strcat s "]")
+)
+
+(defun mcp-numbers-to-json (nums / s first x)
+  "Format a list of numbers as a JSON array."
+  (setq s "[" first T)
+  (foreach x nums
+    (if (not first) (setq s (strcat s ",")))
+    (setq first nil)
+    (setq s (strcat s (rtos x 2 6)))
+  )
+  (strcat s "]")
+)
+
+(defun mcp-polyline-json (ent pts bulges closed / geom len area)
+  "JSON fields of a 2D polyline: points, bulges, closed, length, area (null if open)."
+  (setq geom (mcp-polyline-geometry pts bulges closed))
+  (setq len (mcp-native-length ent))
+  (if (null len) (setq len (car geom)))
+  (setq area (if closed (mcp-native-area ent) nil))
+  (if (and closed (null area)) (setq area (cadr geom)))
+  (strcat ",\"points\":" (mcp-points-to-json pts)
+          ",\"bulges\":" (mcp-numbers-to-json bulges)
+          ",\"closed\":" (if closed "true" "false")
+          ",\"length\":" (rtos len 2 6)
+          ",\"area\":" (mcp-num-json area))
+)
+
+(defun mcp-hatch-get-json (ent ent-data handle elayer
+                           / prefix style-code style num-paths remaining k flag
+                             has-bulge closed-flag nverts vcount vpts vbulges geom
+                             loops loop-json all-poly poly-area area note)
+  "HATCH payload: per-loop boundaries (polyline loops with points and bulges;
+   edge loops by type only) and the net area. The area is AutoCAD's own Area
+   property (islands subtracted by the hatch style). Without it, a single
+   polyline loop is computed from its vertices and bulges; any other boundary
+   returns area null with area_note, never a silent sum of loops."
+  (setq prefix (strcat "{\"type\":\"HATCH\",\"handle\":\"" handle "\",\"layer\":\"" elayer "\""))
+  (setq style-code (cdr (assoc 75 ent-data)))
+  (setq style (cond ((= style-code 0) "normal") ((= style-code 1) "outer")
+                    ((= style-code 2) "ignore") (t "unknown")))
+  (setq num-paths (cdr (assoc 91 ent-data)))
+  (if (null num-paths) (setq num-paths 0))
+  (setq remaining (cdr (member (assoc 91 ent-data) ent-data)))
+  (setq loops "" k 0 all-poly T poly-area nil)
+  (while (< k num-paths)
+    (while (and remaining (/= (caar remaining) 92))
+      (setq remaining (cdr remaining))
+    )
+    (if remaining
+      (progn
+        (setq flag (cdar remaining) remaining (cdr remaining))
+        (setq loop-json (strcat "{\"external\":" (if (= 1 (logand flag 1)) "true" "false")
+                                ",\"outermost\":" (if (= 16 (logand flag 16)) "true" "false")))
+        (if (= 2 (logand flag 2))
+          (progn
+            (setq has-bulge (cdr (assoc 72 remaining)))
+            (setq closed-flag (cdr (assoc 73 remaining)))
+            (setq nverts (cdr (assoc 93 remaining)))
+            (setq vpts '() vbulges '() vcount 0)
+            (while (and remaining (< vcount nverts))
+              (while (and remaining (/= (caar remaining) 10))
+                (setq remaining (cdr remaining))
+              )
+              (if remaining
+                (progn
+                  (setq vpts (cons (cdar remaining) vpts) remaining (cdr remaining))
+                  (if (and remaining (= (caar remaining) 42))
+                    (setq vbulges (cons (cdar remaining) vbulges) remaining (cdr remaining))
+                    (setq vbulges (cons 0.0 vbulges))
+                  )
+                )
+              )
+              (setq vcount (1+ vcount))
+            )
+            (setq vpts (reverse vpts) vbulges (reverse vbulges))
+            (setq geom (mcp-polyline-geometry vpts vbulges T))
+            (setq poly-area (cadr geom))
+            (setq loop-json (strcat loop-json ",\"path_type\":\"polyline\""
+                                    ",\"points\":" (mcp-points-to-json vpts)
+                                    ",\"bulges\":" (mcp-numbers-to-json vbulges)
+                                    ",\"closed\":" (if (= closed-flag 1) "true" "false")
+                                    ",\"area\":" (rtos poly-area 2 6) "}"))
+          )
+          (progn
+            (setq all-poly nil)
+            (setq loop-json (strcat loop-json ",\"path_type\":\"edge\"}"))
+          )
+        )
+        (setq loops (strcat loops (if (= k 0) "" ",") loop-json))
+      )
+      (setq all-poly nil)
+    )
+    (setq k (1+ k))
+  )
+  (setq area (mcp-native-area ent) note nil)
+  (if (null area)
+    (if (and all-poly (= num-paths 1))
+      (setq area poly-area)
+      (setq note "AutoCAD returned no Area and the boundary has islands or edge loops; not computed")
+    )
+  )
+  (strcat prefix ",\"hatch_style\":\"" style "\""
+          ",\"boundaries\":[" loops "]"
+          ",\"area\":" (mcp-num-json area)
+          ",\"area_approximate\":false"
+          (if note (strcat ",\"area_note\":\"" note "\"") "")
+          "}")
+)
+
+;; -----------------------------------------------------------------------
 ;; Command dispatcher — WHITELIST ONLY, no eval
 ;; -----------------------------------------------------------------------
 
@@ -944,7 +1160,8 @@
 
 ;; --- Entity query: get ---
 
-(defun mcp-cmd-entity-get (params / entity-id ent ent-data etype handle elayer result)
+(defun mcp-cmd-entity-get (params / entity-id ent ent-data etype handle elayer result
+                                    vpts vbulges flag is-closed len sub-ent sub-data pair)
   (setq entity-id (mcp-json-get-string params "entity_id"))
   (if (= entity-id "last")
     (setq ent (entlast))
@@ -957,20 +1174,88 @@
       (setq etype (cdr (assoc 0 ent-data)))
       (setq handle (cdr (assoc 5 ent-data)))
       (setq elayer (cdr (assoc 8 ent-data)))
-      (setq result (strcat "{\"type\":\"" etype "\",\"handle\":\"" handle "\",\"layer\":\"" elayer "\""))
-      ;; Add type-specific info
       (cond
-        ((= etype "LINE")
-         (setq result (strcat result
-           ",\"start\":[" (rtos (car (cdr (assoc 10 ent-data))) 2 6) "," (rtos (cadr (cdr (assoc 10 ent-data))) 2 6) "]"
-           ",\"end\":[" (rtos (car (cdr (assoc 11 ent-data))) 2 6) "," (rtos (cadr (cdr (assoc 11 ent-data))) 2 6) "]")))
-        ((= etype "CIRCLE")
-         (setq result (strcat result
-           ",\"center\":[" (rtos (car (cdr (assoc 10 ent-data))) 2 6) "," (rtos (cadr (cdr (assoc 10 ent-data))) 2 6) "]"
-           ",\"radius\":" (rtos (cdr (assoc 40 ent-data)) 2 6))))
+        ;; HATCH has its own JSON builder (needs the raw group-code sequence,
+        ;; not just assoc lookups) — return it directly.
+        ((= etype "HATCH")
+         (cons T (mcp-hatch-get-json ent ent-data handle elayer)))
+        (t
+         (progn
+           (setq result (strcat "{\"type\":\"" etype "\",\"handle\":\"" handle "\",\"layer\":\"" elayer "\""))
+           ;; Add type-specific info
+           (cond
+             ((= etype "LINE")
+              (setq result (strcat result
+                ",\"start\":[" (rtos (car (cdr (assoc 10 ent-data))) 2 6) "," (rtos (cadr (cdr (assoc 10 ent-data))) 2 6) "]"
+                ",\"end\":[" (rtos (car (cdr (assoc 11 ent-data))) 2 6) "," (rtos (cadr (cdr (assoc 11 ent-data))) 2 6) "]")))
+             ((= etype "CIRCLE")
+              (setq result (strcat result
+                ",\"center\":[" (rtos (car (cdr (assoc 10 ent-data))) 2 6) "," (rtos (cadr (cdr (assoc 10 ent-data))) 2 6) "]"
+                ",\"radius\":" (rtos (cdr (assoc 40 ent-data)) 2 6))))
+             ((= etype "LWPOLYLINE")
+              (progn
+                ;; Each vertex is a group 10 followed (later) by its bulge, group 42.
+                (setq vpts '() vbulges '())
+                (foreach pair ent-data
+                  (cond
+                    ((= (car pair) 10)
+                     (setq vpts (cons (cdr pair) vpts) vbulges (cons 0.0 vbulges)))
+                    ((and (= (car pair) 42) vbulges)
+                     (setq vbulges (cons (cdr pair) (cdr vbulges))))
+                  )
+                )
+                (setq vpts (reverse vpts) vbulges (reverse vbulges))
+                (setq flag (cdr (assoc 70 ent-data)))
+                (if (not flag) (setq flag 0))
+                (setq is-closed (= 1 (logand flag 1)))
+                (setq result (strcat result (mcp-polyline-json ent vpts vbulges is-closed)))
+              ))
+             ((= etype "POLYLINE")
+              (progn
+                (setq flag (cdr (assoc 70 ent-data)))
+                (if (not flag) (setq flag 0))
+                (setq is-closed (= 1 (logand flag 1)))
+                (if (/= 0 (logand flag 80))
+                  ;; 16 = 3D polygon mesh, 64 = polyface mesh
+                  (setq result (strcat result
+                    ",\"unsupported\":true,\"reason\":\"polyface or polygon mesh: no polyline length or area\""))
+                  (progn
+                    ;; Skip spline-frame control points (vertex flag 16).
+                    (setq vpts '() vbulges '() sub-ent (entnext ent))
+                    (while sub-ent
+                      (setq sub-data (entget sub-ent))
+                      (if (and (= (cdr (assoc 0 sub-data)) "VERTEX")
+                               (= 0 (logand 16 (if (assoc 70 sub-data) (cdr (assoc 70 sub-data)) 0))))
+                        (setq vpts (cons (cdr (assoc 10 sub-data)) vpts)
+                              vbulges (cons (if (assoc 42 sub-data) (cdr (assoc 42 sub-data)) 0.0) vbulges))
+                      )
+                      (if (= (cdr (assoc 0 sub-data)) "SEQEND")
+                        (setq sub-ent nil)
+                        (setq sub-ent (entnext sub-ent))
+                      )
+                    )
+                    (setq vpts (reverse vpts) vbulges (reverse vbulges))
+                    (if (= 8 (logand flag 8))
+                      ;; 3D polyline: straight segments, no area.
+                      (progn
+                        (setq len (mcp-native-length ent))
+                        (if (null len) (setq len (mcp-polyline3d-length vpts is-closed)))
+                        (setq result (strcat result
+                          ",\"points\":" (mcp-points3-to-json vpts)
+                          ",\"closed\":" (if is-closed "true" "false")
+                          ",\"length\":" (rtos len 2 6)
+                          ",\"area\":null,\"area_note\":\"not applicable to a 3D polyline\"")))
+                      (setq result (strcat result (mcp-polyline-json ent vpts vbulges is-closed)))
+                    )
+                  )
+                )
+              ))
+           )
+           (setq result (strcat result "}"))
+           (cons T result)
+         )
+        )
       )
-      (setq result (strcat result "}"))
-      (cons T result)
     )
   )
 )

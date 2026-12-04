@@ -115,7 +115,15 @@ async def entity(
     Read operations:
       list              — layer? → list entities
       count             — layer? → count entities
-      get               — entity_id → entity details
+      get               — entity_id → entity details.
+                          LWPOLYLINE/POLYLINE: points, bulges, closed, length, area
+                          (null when open). Bulged segments count as arcs in length
+                          and area. 3D POLYLINE: [x,y,z] points, length, area null.
+                          Polyface/mesh: unsupported with reason.
+                          HATCH: hatch_style, boundaries (per loop: path_type,
+                          external, outermost, points, area), area = net hatched area
+                          (islands subtracted), area_approximate and area_note when
+                          the area is approximate or could not be computed.
 
     Modify operations:
       copy    — entity_id, data: {dx, dy}
