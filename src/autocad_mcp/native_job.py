@@ -88,6 +88,13 @@ HOUSE_TEMPLATE_RULE = (
 OPEN_STARTUP_TIMEOUT_S = 180
 #: LT can take well over 10 s to exit after WM_CLOSE (licence check-in, add-ins).
 CLOSE_EXIT_WAIT_S = 60
+STOPPED_CLEAN_CLOSE_RULE = (
+    "close of a job whose worker already stopped skips the save only when job observe's own "
+    "readings show the job's drawing clean: worker heartbeat state stopped for the job's session "
+    "and drawing, integer DBMOD 0, no pcad-pending.json and no request id on the heartbeat; then "
+    "the same owned-process guard, WM_CLOSE and close_requested record as a saving close. DBMOD "
+    "non-zero, a pending request, an unreadable reading or another drawing refuses by name"
+)
 
 
 def default_executable():
@@ -330,11 +337,21 @@ async def manage(data):
         launch_registry.owned(record)  # never a process this server did not launch
         exit_wait_s = max(1.0, min(300.0, float(data.get("exit_wait_s", CLOSE_EXIT_WAIT_S))))
         if record.get("state") == "close_requested":
-            # A prior close saved, stopped the worker and posted WM_CLOSE: resume from that record.
+            # A prior close saved (or found the stopped worker clean), stopped the worker and
+            # posted WM_CLOSE: resume from that record.
             if state.get("state") != "stopped":
                 raise RuntimeError("JOB_CLOSE_RESUME_REQUIRES_STOPPED_WORKER")
-            if fingerprint(record["drawing"])["sha256"] != record["final_save"]["file"]["sha256"]:
+            if fingerprint(record["drawing"])["sha256"] != _close_basis_sha256(record):
                 raise RuntimeError("JOB_DRAWING_CHANGED_SINCE_CLOSE_SAVE")
+        elif state.get("state") == "stopped":
+            # No worker to save through: close only a clean document (STOPPED_CLEAN_CLOSE_RULE).
+            record.update(
+                state="close_requested",
+                close_without_save=stopped_clean_basis(record, state, directory),
+            )
+            publish(directory / "job.json", record)
+            _drop_backend(directory)
+            win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
         else:
             backend = client._backend
             if (
@@ -371,35 +388,128 @@ async def manage(data):
                 if win32event.WaitForSingleObject(handle, 0) == win32con.WAIT_OBJECT_0:
                     return _closed(record, directory, "closed_clean")
                 await asyncio.sleep(0.25)
+            unsaved = "final_save" not in record
             if not data.get("terminate_if_clean"):
                 return dict(
                     ok=False,
-                    error="JOB_CLOSE_PENDING_INSPECT_DESKTOP; the drawing is saved and the worker "
-                    "stopped: observe the job, or close again with terminate_if_clean",
-                    payload=dict(job=data["path"], pid=record["pid"], final_save=record["final_save"]),
+                    error="JOB_CLOSE_PENDING_INSPECT_DESKTOP; the drawing is "
+                    + ("clean (DBMOD 0, no save needed)" if unsaved else "saved")
+                    + " and the worker stopped: observe the job, or close again with "
+                    "terminate_if_clean",
+                    payload=dict(
+                        job=data["path"],
+                        pid=record["pid"],
+                        final_save=record.get("final_save"),
+                        close_without_save=record.get("close_without_save"),
+                    ),
                 )
-            # Saved (final_save), worker stopped with DBMOD 0, drawing unchanged on disk and the
-            # exact owned process re-verified: ending it discards nothing.
-            if fingerprint(record["drawing"])["sha256"] != record["final_save"]["file"]["sha256"]:
+            # Saved (final_save) or found clean by the stopped worker (close_without_save), worker
+            # stopped with DBMOD 0, drawing unchanged on disk and the exact owned process
+            # re-verified: ending it discards nothing the worker saw.
+            if fingerprint(record["drawing"])["sha256"] != _close_basis_sha256(record):
                 raise RuntimeError("JOB_DRAWING_CHANGED_SINCE_CLOSE_SAVE")
             launch_registry.owned(record)
             win32api.TerminateProcess(handle, 1)
             if win32event.WaitForSingleObject(handle, 10000) != win32con.WAIT_OBJECT_0:
                 return dict(ok=False, error="JOB_TERMINATE_PENDING", payload=dict(pid=record["pid"]))
-            return _closed(record, directory, "terminated_after_clean_save")
+            return _closed(
+                record,
+                directory,
+                "terminated_after_clean_stop" if unsaved else "terminated_after_clean_save",
+            )
         finally:
             handle.Close()
     raise ValueError("UNKNOWN_JOB_ACTION")
 
 
 def _closed(record, directory, state):
-    from autocad_mcp import client, launch_registry
+    from autocad_mcp import launch_registry
 
     record["state"] = state
     publish(directory / "job.json", record)
     launch_registry.mark(record["pid"], record["ipc_dir"], state)
-    client._backend = None
+    _drop_backend(directory)
     return dict(ok=True, payload=record)
+
+
+def _drop_backend(directory):
+    """Detach the server's backend only when it is bound to this job; another job stays attached."""
+    from autocad_mcp import client
+
+    backend = client._backend
+    if backend is not None and getattr(backend, "_ipc_dir", None) == Path(directory):
+        client._backend = None
+
+
+def _close_basis_sha256(record):
+    """The DWG SHA-256 a resumed or terminating close must still find on disk."""
+    basis = record.get("final_save") or record.get("close_without_save")
+    try:
+        return basis["file"]["sha256"]
+    except (KeyError, TypeError):
+        raise RuntimeError("JOB_CLOSE_RECORD_UNREADABLE; no final_save or close_without_save") from None
+
+
+def stopped_clean_basis(record, state, directory):
+    """The evidence for closing a job whose worker stopped, without a save (STOPPED_CLEAN_CLOSE_RULE).
+
+    `state` is the worker heartbeat `job observe` reports; the pending request is read with the
+    same inspect_pending. Nothing is assumed: a missing or non-integer reading refuses.
+    """
+    from autocad_mcp.desktop import inspect_pending
+
+    try:
+        ipc = inspect_pending(directory)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError(
+            f"JOB_CLOSE_STOPPED_WORKER_STATE_UNREADABLE: pending marker ({exc}); {STOPPED_CLEAN_CLOSE_RULE}"
+        ) from None
+    if not isinstance(ipc, dict) or "pending" not in ipc:
+        raise RuntimeError(
+            "JOB_CLOSE_STOPPED_WORKER_STATE_UNREADABLE: pending marker; " + STOPPED_CLEAN_CLOSE_RULE
+        )
+    if ipc["pending"] is not None:
+        request = ipc["pending"].get("request_id") if isinstance(ipc["pending"], dict) else None
+        raise RuntimeError(
+            f"JOB_CLOSE_STOPPED_WORKER_PENDING_REQUEST: {request}; reconcile it first; "
+            + STOPPED_CLEAN_CLOSE_RULE
+        )
+    dbmod, request_id = state.get("dbmod"), state.get("request_id", "")
+    if state.get("state") != "stopped" or type(dbmod) is not int or not isinstance(request_id, str):
+        raise RuntimeError(
+            "JOB_CLOSE_STOPPED_WORKER_STATE_UNREADABLE: worker heartbeat "
+            f"state={state.get('state')!r} dbmod={dbmod!r}; " + STOPPED_CLEAN_CLOSE_RULE
+        )
+    if request_id:
+        raise RuntimeError(
+            f"JOB_CLOSE_STOPPED_WORKER_PENDING_REQUEST: {request_id} (on the stopped heartbeat); "
+            + STOPPED_CLEAN_CLOSE_RULE
+        )
+    try:
+        same = normalize_drawing(state.get("drawing")) == normalize_drawing(record["drawing"])
+    except ValueError:
+        raise RuntimeError(
+            "JOB_CLOSE_STOPPED_WORKER_STATE_UNREADABLE: heartbeat drawing; " + STOPPED_CLEAN_CLOSE_RULE
+        ) from None
+    if not same:
+        raise RuntimeError(
+            "JOB_CLOSE_STOPPED_WORKER_DRAWING_MISMATCH: the heartbeat names another drawing; "
+            + STOPPED_CLEAN_CLOSE_RULE
+        )
+    if dbmod != 0:
+        raise RuntimeError(
+            f"JOB_CLOSE_STOPPED_WORKER_DOCUMENT_MODIFIED: DBMOD {dbmod}; the stopped worker cannot "
+            "save, so close refuses rather than discard; " + STOPPED_CLEAN_CLOSE_RULE
+        )
+    return dict(
+        rule=STOPPED_CLEAN_CLOSE_RULE,
+        worker={
+            key: state.get(key)
+            for key in ("session", "sequence", "reason", "drawing", "dbmod", "writestat",
+                        "cmdactive", "heartbeat_age_s")
+        },
+        file=fingerprint(record["drawing"]),
+    )
 
 
 async def open_job(data):

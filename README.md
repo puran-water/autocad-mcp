@@ -429,8 +429,9 @@ checks, not review gates.
 
 Keep one Windows MCP process alive for the job. `system.job launch/attach/close`
 runs on Windows without additional WSL process launches. `close` saves first and
-requires a stopped worker and DBMOD=0. It never discards unsaved changes or kills an
-unrelated AutoCAD process. `system.worker renew` renews the same document at a safe
+requires a stopped worker and DBMOD=0; a worker that already stopped is closed without
+a save only when observe shows DBMOD=0 and no pending request. It never discards
+unsaved changes or kills an unrelated AutoCAD process. `system.worker renew` renews the same document at a safe
 boundary. Request uncertainty stops mutations; no timeout is automatically replayed.
 
 The [queue workflow](docs/queue-workflow.md) documents qualification and operational
