@@ -217,7 +217,7 @@ class TestEntityQuery:
         r = await backend.entity_get(handle)
         assert r.ok
         assert r.payload["closed"] is False
-        assert "area" not in r.payload
+        assert r.payload["area"] is None
         assert abs(r.payload["length"] - 20.0) < 0.01
 
     async def test_entity_get_polyline_legacy(self, backend):
@@ -242,6 +242,73 @@ class TestEntityQuery:
         assert len(r.payload["boundaries"]) == 1
         assert r.payload["boundaries"][0]["area"] == 400.0
         assert r.payload["area"] == 400.0
+        assert r.payload["area_approximate"] is False
+
+    async def test_entity_get_lwpolyline_semicircular_end(self, backend):
+        # 10 x 4 rectangle whose right end is a semicircle of radius 2 (bulge 1, CCW).
+        e = backend._msp.add_lwpolyline(
+            [(0, 0, 0), (10, 0, 1), (10, 4, 0), (0, 4, 0)], format="xyb", close=True
+        )
+        r = await backend.entity_get(e.dxf.handle)
+        assert r.ok
+        assert r.payload["bulges"] == [0.0, 1.0, 0.0, 0.0]
+        assert r.payload["area"] == pytest.approx(40.0 + 2.0 * math.pi)
+        assert r.payload["length"] == pytest.approx(24.0 + 2.0 * math.pi)
+
+    async def test_entity_get_lwpolyline_clockwise_bulge_and_closing_segment(self, backend):
+        # Same shape traversed clockwise; the arc is the closing segment (last vertex bulge).
+        e = backend._msp.add_lwpolyline(
+            [(10, 0, 0), (0, 0, 0), (0, 4, 0), (10, 4, -1)], format="xyb", close=True
+        )
+        r = await backend.entity_get(e.dxf.handle)
+        assert r.payload["area"] == pytest.approx(40.0 + 2.0 * math.pi)
+        assert r.payload["length"] == pytest.approx(24.0 + 2.0 * math.pi)
+
+    async def test_entity_get_open_bulged_polyline_length(self, backend):
+        # Quarter arc (bulge tan(22.5 deg)) of radius 5 followed by a straight 3.
+        b = math.tan(math.radians(22.5))
+        e = backend._msp.add_lwpolyline([(5, 0, b), (0, 5, 0), (0, 8, 0)], format="xyb")
+        r = await backend.entity_get(e.dxf.handle)
+        assert r.payload["closed"] is False
+        assert r.payload["area"] is None
+        assert r.payload["length"] == pytest.approx(2.5 * math.pi + 3.0)
+
+    async def test_entity_get_polyline2d_bulge(self, backend):
+        e = backend._msp.add_polyline2d([(0, 0), (10, 0), (10, 4), (0, 4)], close=True)
+        e.vertices[1].dxf.bulge = 1.0
+        r = await backend.entity_get(e.dxf.handle)
+        assert r.payload["area"] == pytest.approx(40.0 + 2.0 * math.pi)
+        assert r.payload["length"] == pytest.approx(24.0 + 2.0 * math.pi)
+
+    async def test_entity_get_polyline3d_length_no_area(self, backend):
+        e = backend._msp.add_polyline3d([(0, 0, 0), (3, 4, 0), (3, 4, 12)], close=False)
+        r = await backend.entity_get(e.dxf.handle)
+        assert r.payload["length"] == pytest.approx(17.0)
+        assert r.payload["area"] is None
+        assert r.payload["points"][2] == [3.0, 4.0, 12.0]
+
+    async def test_entity_get_hatch_island_subtracted(self, backend):
+        h = backend._msp.add_hatch()
+        h.paths.add_polyline_path([(0, 0), (20, 0), (20, 20), (0, 20)], is_closed=True, flags=1)
+        h.paths.add_polyline_path([(5, 5), (10, 5), (10, 10), (5, 10)], is_closed=True, flags=0)
+        r = await backend.entity_get(h.dxf.handle)
+        assert r.ok
+        assert r.payload["hatch_style"] == "normal"
+        assert [b["depth"] for b in r.payload["boundaries"]] == [0, 1]
+        assert r.payload["area"] == pytest.approx(375.0)
+        assert r.payload["area_approximate"] is False
+
+    async def test_entity_get_hatch_arc_edge_flagged_approximate(self, backend):
+        h = backend._msp.add_hatch()
+        path = h.paths.add_edge_path(flags=1)
+        path.add_line((0, 0), (10, 0))
+        path.add_arc((10, 2), radius=2, start_angle=-90, end_angle=90)
+        path.add_line((10, 4), (0, 4))
+        path.add_line((0, 4), (0, 0))
+        r = await backend.entity_get(h.dxf.handle)
+        assert r.payload["area_approximate"] is True
+        assert "arc" in r.payload["area_note"]
+        assert r.payload["area"] == pytest.approx(40.0 + 2.0 * math.pi, rel=1e-4)
 
 
 # ---------------------------------------------------------------------------
