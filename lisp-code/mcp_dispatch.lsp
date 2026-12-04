@@ -584,7 +584,15 @@
      (progn
        (setq path (mcp-json-get-string params-json "path"))
        (if path
-         (progn (command "_.SAVEAS" "DXF" path) (cons T (strcat "\"" path "\"")))
+         (progn
+           (setvar "FILEDIA" 0)
+           ;; DXF asks for the precision before the file name: "" keeps the
+           ;; default. An existing file asks to be replaced.
+           (if (findfile path)
+             (command "_.SAVEAS" "_DXF" "" path "_Y")
+             (command "_.SAVEAS" "_DXF" "" path))
+           (setvar "FILEDIA" 1)
+           (cons T (strcat "\"" (mcp-escape-string path) "\"")))
          (cons nil "Save path required"))))
 
     ((= cmd-name "drawing-purge")
@@ -912,13 +920,17 @@
     (if (not (findfile code-file))
       (cons nil (strcat "Code file not found: " code-file))
       (progn
-        ;; Suppress SECURELOAD dialog for MCP temp files
+        ;; Suppress SECURELOAD dialog for MCP temp files. Some builds refuse
+        ;; this setvar; that must not abort the command.
         (setq old-secureload (getvar "SECURELOAD"))
-        (setvar "SECURELOAD" 0)
+        (vl-catch-all-apply 'setvar (list "SECURELOAD" 0))
         (setq result (vl-catch-all-apply 'load (list code-file)))
-        (setvar "SECURELOAD" old-secureload)
+        (if old-secureload (vl-catch-all-apply 'setvar (list "SECURELOAD" old-secureload)))
         (if (vl-catch-all-error-p result)
-          (cons nil (strcat "LISP error: " (vl-catch-all-error-message result)))
+          (cons nil (strcat "LISP error: " (vl-catch-all-error-message result)
+                            (if (wcmatch (strcase (vl-catch-all-error-message result)) "*CANCEL*")
+                              " (add the IPC directory to Options > Files > Trusted Locations)"
+                              "")))
           (cons T (strcat "\"" (mcp-escape-string (vl-princ-to-string result)) "\""))
         )
       )
@@ -1097,7 +1109,10 @@
   (setq ratio (mcp-json-get-number params "ratio"))
   (setq layer (mcp-json-get-string params "layer"))
   (if layer (progn (ensure_layer_exists layer "white" "CONTINUOUS") (set_current_layer layer)))
-  (command "_ELLIPSE" "_C" (list cx cy 0.0) (list mx my 0.0) ratio)
+  ;; (major_x, major_y) is the major-axis endpoint. The next prompt asks for the
+  ;; distance from the center to the other axis, not the ratio.
+  (command "_ELLIPSE" "_C" (list cx cy 0.0) (list mx my 0.0)
+           (* ratio (distance (list cx cy) (list mx my))))
   (cons T (strcat "{\"entity_type\":\"ELLIPSE\",\"handle\":\"" (cdr (assoc 5 (entget (entlast)))) "\"}"))
 )
 
@@ -1321,11 +1336,19 @@
   (setq row-dist (mcp-json-get-number params "row_dist"))
   (setq col-dist (mcp-json-get-number params "col_dist"))
   (if (= entity-id "last") (setq ent (entlast)) (setq ent (handent entity-id)))
-  (if ent
-    (progn
-      (command "_.ARRAY" ent "" "_R" rows cols row-dist col-dist)
-      (cons T (strcat "{\"rows\":" (itoa rows) ",\"cols\":" (itoa cols) "}")))
-    (cons nil "Entity not found")
+  (cond
+    ((not ent) (cons nil "Entity not found"))
+    ((or (< rows 1) (< cols 1)) (cons nil "rows and cols must be at least 1"))
+    (T
+     ;; ARRAY is associative and grip-driven since 2012; -ARRAY keeps the
+     ;; classic prompts. Row distance is asked only when rows > 1, column
+     ;; distance only when cols > 1; a 1 x 1 array asks neither.
+     (if (or (> rows 1) (> cols 1))
+       (progn
+         (command "_.-ARRAY" ent "" "_R" rows cols)
+         (if (> rows 1) (command row-dist))
+         (if (> cols 1) (command col-dist))))
+     (cons T (strcat "{\"rows\":" (itoa rows) ",\"cols\":" (itoa cols) "}")))
   )
 )
 
@@ -1402,7 +1425,58 @@
 
 ;; --- Block operations (insert-with-attributes, get-attributes, update-attribute) ---
 
-(defun mcp-cmd-block-insert-with-attribs (params / name x y scale rotation attributes ent)
+(defun mcp-insert-block (name x y scale rotation / old-attreq before)
+  "Insert a block with no attribute or scale prompts. Returns the INSERT ename, or nil."
+  (setq old-attreq (getvar "ATTREQ") before (entlast))
+  (setvar "ATTREQ" 0)
+  ;; Preset scale and rotation before the point so no prompt follows it, for
+  ;; uniformly and freely scaled blocks alike.
+  (command "_.-INSERT" name "_S" scale "_R" rotation (list x y 0.0))
+  (setvar "ATTREQ" old-attreq)
+  (if (not (equal before (entlast))) (entlast))
+)
+
+(defun mcp-json-string-end (json pos / len)
+  "1-based position of the closing quote of the JSON string starting at POS."
+  (setq len (strlen json))
+  (while (and (<= pos len) (/= (substr json pos 1) "\""))
+    (setq pos (if (= (substr json pos 1) "\\") (+ pos 2) (1+ pos))))
+  pos
+)
+
+(defun mcp-json-get-flat-object (json key / pos len ch k v start pairs)
+  "Pairs (KEY . value) of the flat object under KEY; non-string values as literal text."
+  (if (setq pos (vl-string-search (strcat "\"" key "\"") json))
+    (progn
+      (setq pos (vl-string-search ":" json (+ pos (strlen key) 2)) len (strlen json))
+      (if pos (setq pos (+ pos 2)))
+      (while (and pos (<= pos len) (member (substr json pos 1) '(" " "\t" "\n" "\r")))
+        (setq pos (1+ pos)))
+      (if (and pos (= (substr json pos 1) "{"))
+        (progn
+          (setq pos (1+ pos))
+          (while (and (<= pos len) (/= (setq ch (substr json pos 1)) "}"))
+            (if (= ch "\"")
+              (progn
+                (setq k (mcp-json-parse-string-at json (1+ pos))
+                      pos (vl-string-search ":" json (mcp-json-string-end json (1+ pos)))
+                      pos (+ pos 2))
+                (while (member (substr json pos 1) '(" " "\t" "\n" "\r")) (setq pos (1+ pos)))
+                (if (= (substr json pos 1) "\"")
+                  (setq v (mcp-json-parse-string-at json (1+ pos))
+                        pos (1+ (mcp-json-string-end json (1+ pos))))
+                  (progn
+                    (setq start pos)
+                    (while (and (<= pos len) (not (member (substr json pos 1) '("," "}"))))
+                      (setq pos (1+ pos)))
+                    (setq v (vl-string-trim " \t\n\r" (substr json start (- pos start))))))
+                (setq pairs (cons (cons k v) pairs)))
+              (setq pos (1+ pos)))))))
+  )
+  (reverse pairs)
+)
+
+(defun mcp-cmd-block-insert-with-attribs (params / name x y scale rotation ent pair)
   (setq name (mcp-json-get-string params "name"))
   (setq x (mcp-json-get-number params "x"))
   (setq y (mcp-json-get-number params "y"))
@@ -1412,10 +1486,13 @@
   (if (not rotation) (setq rotation 0.0))
   (if (tblsearch "BLOCK" name)
     (progn
-      ;; Insert with ATTREQ=1 to fill attributes
-      (command "_.INSERT" name (list x y 0.0) scale scale rotation)
-      ;; Note: attribute values are applied separately via update-attribute
-      (cons T (strcat "{\"entity_type\":\"INSERT\",\"handle\":\"" (cdr (assoc 5 (entget (entlast)))) "\"}")))
+      (if (setq ent (mcp-insert-block name x y scale rotation))
+        (progn
+          ;; Fill attributes from {"TAG": "value", ...}; tags match case-insensitively
+          (foreach pair (mcp-json-get-flat-object params "attributes")
+            (set_attribute_value ent (car pair) (cdr pair)))
+          (cons T (strcat "{\"entity_type\":\"INSERT\",\"handle\":\"" (cdr (assoc 5 (entget ent))) "\"}")))
+        (cons nil (strcat "Block '" name "' was not inserted"))))
     (cons nil (strcat "Block '" name "' not found"))
   )
 )
@@ -1620,7 +1697,7 @@
   (cons T (strcat "{\"blocks\":[" block-list "]}"))
 )
 
-(defun mcp-cmd-block-insert (params / name x y scale rotation block-id)
+(defun mcp-cmd-block-insert (params / name x y scale rotation block-id ent)
   (setq name (mcp-json-get-string params "name"))
   (setq x (mcp-json-get-number params "x"))
   (setq y (mcp-json-get-number params "y"))
@@ -1631,11 +1708,13 @@
   (if (not rotation) (setq rotation 0.0))
   (if (tblsearch "BLOCK" name)
     (progn
-      (command "_.INSERT" name (list x y 0.0) scale scale rotation)
-      (if (and block-id (> (strlen block-id) 0))
-        (set_attribute_value (entlast) "ID" block-id)
-      )
-      (cons T (strcat "{\"entity_type\":\"INSERT\",\"handle\":\"" (cdr (assoc 5 (entget (entlast)))) "\"}"))
+      (if (setq ent (mcp-insert-block name x y scale rotation))
+        (progn
+          (if (and block-id (> (strlen block-id) 0))
+            (set_attribute_value ent "ID" block-id)
+          )
+          (cons T (strcat "{\"entity_type\":\"INSERT\",\"handle\":\"" (cdr (assoc 5 (entget ent))) "\"}")))
+        (cons nil (strcat "Block '" name "' was not inserted")))
     )
     (cons nil (strcat "Block '" name "' not found"))
   )
