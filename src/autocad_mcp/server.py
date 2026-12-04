@@ -470,6 +470,20 @@ async def view(
 # ==========================================================================
 
 
+def _launched_jobs():
+    """Owned AutoCAD processes for system.status; a registry fault is reported, not raised."""
+    import sys
+
+    if sys.platform != "win32":
+        return []
+    try:
+        from autocad_mcp.launch_registry import instances
+
+        return instances()
+    except Exception as e:
+        return {"error": str(e)}
+
+
 @mcp.tool(annotations={"title": "AutoCAD MCP System", "readOnlyHint": True}, structured_output=False)
 @_safe("system")
 async def system(
@@ -488,7 +502,12 @@ async def system(
       revision      — Journaled native batch/read/export_page/frames/plot/save/checkpoint. data: {action, drawing, ...}
       desktop       — Read Windows state/pending receipt without IPC init; data: {screenshot_path?}.
       worker        — File queue lifecycle. data: {action: observe|prepare|stop|renew, drawing?, session?}. Renew saves and renews the same document; others bypass IPC init.
-      job           — Isolated AutoCAD LT job. launch: {action, drawing, ipc_dir, executable}; observe/attach/close: {action, path: absolute job.json}. No keyboard input; close saves first.
+      job           — Isolated AutoCAD LT job, one drawing per process, /b startup loads the dispatcher.
+                      open: {action, drawing, template?, ipc_dir?, executable?, timeout_s?} launches an owned
+                      process, waits for its worker, attaches and pings; template (.dwt/.dwg path or "house")
+                      creates drawing, never overwriting. launch: same fields, no wait. list: owned processes.
+                      observe/attach/close: {action, path: absolute job.json}. close saves first and acts only
+                      on a PID this server launched. No keyboard input.
       acknowledge   — Acknowledge reconciled completion or proven v2 cancellation. data: {request_id}
       execute_lisp  — Execute arbitrary AutoLISP code (File IPC only). data: {code}
 
@@ -501,8 +520,16 @@ async def system(
         from autocad_mcp.native_job import manage
         return _json(await manage(data))
     elif operation == "status" or operation == "get_backend":
-        backend = await get_backend()
+        launched = _launched_jobs() if operation == "status" else None
+        try:
+            backend = await get_backend()
+        except Exception as e:
+            if launched is None:
+                raise
+            return _json({"ok": False, "error": str(e), "launched_jobs": launched})
         result = await backend.status()
+        if launched is not None and isinstance(result.payload, dict):
+            result.payload["launched_jobs"] = launched
         return await add_screenshot_if_available(result, include_screenshot)
     elif operation == "health":
         try:
