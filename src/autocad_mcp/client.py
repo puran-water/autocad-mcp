@@ -147,6 +147,33 @@ def _format_result(
     ]
 
 
+#: A LISP wrapper that catches its own error returns it as a string payload ("ERROR: ..."), the
+#: convention of the c:run batch helpers; the dispatcher then reports a completed load, ok:true.
+#: That payload is a failed batch, so the call fails with LISP_RESULT_ERROR and keeps the payload
+#: for reconciliation. Every other payload passes through unchanged.
+LISP_RESULT_ERROR_PREFIX = "ERROR:"
+LISP_RESULT_ERROR = "LISP_RESULT_ERROR"
+
+
+def lisp_result_failure(result: CommandResult) -> CommandResult:
+    """Fail an execute_lisp result whose payload is a LISP-reported ``ERROR: ...`` string."""
+    payload = result.payload
+    if not result.ok or not isinstance(payload, str) or not payload.lstrip().startswith(LISP_RESULT_ERROR_PREFIX):
+        return result
+    message = payload.lstrip()[len(LISP_RESULT_ERROR_PREFIX):].strip()
+    return CommandResult(
+        ok=False,
+        error=f"{LISP_RESULT_ERROR}: {message}" if message else LISP_RESULT_ERROR,
+        payload={
+            "result": payload,
+            "dispatched": True,
+            "next_action": "The code ran and reported an error; it may have partly applied. "
+                           "Read back the touched handles before any retry. Do not replay the batch.",
+        },
+        receipt=result.receipt,
+    )
+
+
 async def add_screenshot_if_available(
     result: CommandResult,
     include_screenshot: bool = False,
