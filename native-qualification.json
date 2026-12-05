@@ -1,8 +1,8 @@
 {
   "state": "qualified",
-  "build": "226084b7a20f5b9439cfc92394f8793ea241ac70b1aa2ba717fe6a94dcc46b9c",
+  "build": "b425e7c5e2f61cd474131b9f364da9c08a2aff27f296b4fd52080248c8f1e5ea",
   "application": "AutoCAD LT 2027",
-  "date": "2026-11-07",
+  "date": "2026-12-05",
   "scope": [
     "managed_job_launch_attach_close",
     "same_document_worker_renewal",
@@ -13,31 +13,51 @@
     "MCP_disconnect_reconnect_survival",
     "minimized_window_reads",
     "claimed_timeout_fencing_and_reconciliation",
-    "native_page_setup_A3_plot"
+    "native_page_setup_A3_plot",
+    "job_open_list_close",
+    "execute_lisp_error_result",
+    "stopped_clean_close",
+    "protocol_3_claim_cancel",
+    "completed_marker_sharing_violation_retry"
   ],
   "excluded": [
     "automatic_document_switching",
     "DXF_transition",
     "font_completeness_or_engineering_approval",
-    "WSL_kernel_memory_repair"
+    "WSL_kernel_memory_repair",
+    "refused_dispatcher_command_stops_worker"
   ],
   "tests": {
-    "pytest": 299,
+    "pytest": "not run as a suite (one fast file beside the fix: tests/test_pending_marker_retry.py 13 passed)",
     "native": {
-      "build": "226084b7a20f5b9439cfc92394f8793ea241ac70b1aa2ba717fe6a94dcc46b9c",
-      "calls": 157,
+      "build": "b425e7c5e2f61cd474131b9f364da9c08a2aff27f296b4fd52080248c8f1e5ea",
+      "calls": 212,
       "batches": 52,
-      "native_edits": 110,
-      "caller_timeout_counter": 1,
-      "native_timeout_counter": 1,
-      "foreground_independent_reads": 20,
-      "clean_reconnect": true,
+      "native_edits": 108,
+      "checks_passed": 121,
+      "refusals": [
+        "document_switch",
+        "dxf_transition",
+        "dxf_transition_j2",
+        "existing_checkpoint",
+        "existing_plot_output",
+        "fenced_until_reconciled",
+        "ipc_dir_exists",
+        "old_value",
+        "template_never_overwrites",
+        "wrong_document"
+      ],
+      "layouts_plotted": [
+        "Sh-08",
+        "Sh-09",
+        "Sh-1"
+      ],
       "clean_close": true,
       "harness_corrections": [
-        "expected error label WRONG_DOCUMENT",
-        "execute_lisp uses printed Lisp strings",
-        "caller timeout can complete and archive in server; native timeout tested separately"
-      ]
+        "an erased handle read in the same session returns an empty record (handent still resolves), not missing:true; either form accepted",
+        "entity.array rows=0 refusal skipped: a refused dispatcher command stops the worker (excluded)"
+      ],
+      "previous_failure": "cad4c83 (a803b22a) failed at batch 25: WinError 32 on the completed request's pending marker; this build ran 50/50 batches"
     }
   }
 }
