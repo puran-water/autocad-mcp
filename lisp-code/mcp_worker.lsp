@@ -33,6 +33,36 @@
                      ",\"request_id\":\"" *mcp-worker-request* "\"}"))
   (mcp-worker-json-file path json))
 
+;; READY_REREAD_RULE: Python publishes pcad-pending.json and the request's
+;; ready envelope from one payload, each by atomic rename, and only a claim
+;; (this worker) or Python's cancellation moves the ready file away. A read that
+;; differs is therefore a transient read (open refused or the file moved between
+;; findfile and open), never a second request: re-read both up to
+;; *mcp-worker-ready-tries* times, *mcp-worker-ready-delay-ms* apart (well inside
+;; Python's 3 s pickup window). Pending or ready gone is "gone" (cancelled or
+;; withdrawn: nothing to dispatch, no stop); a file still unreadable on the last
+;; try stops READY_PENDING_UNREADABLE; two complete reads that still differ after
+;; every try stop the worker READY_PENDING_MISMATCH as before.
+(setq *mcp-worker-ready-tries* 10 *mcp-worker-ready-delay-ms* 50)
+
+(defun mcp-worker-ready-check (pending ready id / tries request text verdict)
+  ;; Returns ("match" . request-text), ("gone"), ("unreadable") or ("mismatch"). A match is the
+  ;; same envelope in both files and still names request id.
+  (setq tries 0)
+  (while (not verdict)
+    (setq tries (1+ tries)
+          request (if (findfile pending) (mcp-read-file-lines pending))
+          text (if (findfile ready) (mcp-read-file-lines ready)))
+    (cond
+      ((and request text (= request text)
+            (equal (mcp-json-get-string request "request_id") id))
+       (setq verdict (cons "match" request)))
+      ((or (not (findfile pending)) (not (findfile ready))) (setq verdict (list "gone")))
+      ((>= tries *mcp-worker-ready-tries*)
+       (setq verdict (list (if (and request text) "mismatch" "unreadable"))))
+      (T (command-s "_.DELAY" *mcp-worker-ready-delay-ms*))))
+  verdict)
+
 (defun mcp-worker-release (/ lock text)
   (setq lock (strcat *mcp-ipc-dir* "pcad-worker.lock.json"))
   (if (findfile lock)
@@ -43,7 +73,7 @@
 
 (defun mcp-worker-run (token / *error* manifest text lock candidate started last-work
                            last-heartbeat idle-ms max-ms old-echo pending request
-                           files ready result stop-reason now owner acquired)
+                           files ready result stop-reason now owner acquired check)
   (defun *error* (message)
     (if acquired
       (progn
@@ -128,9 +158,15 @@
                               ready (strcat files ".ready.json"))
                         (if (findfile ready)
                           (cond
-                            ((/= request (mcp-read-file-lines ready))
+                            ((= "gone" (car (setq check (mcp-worker-ready-check pending ready
+                                                                    *mcp-worker-request*))))
+                             (setq *mcp-worker-request* ""))
+                            ((= "mismatch" (car check))
                              (setq stop-reason "READY_PENDING_MISMATCH"))
-                            ((not (equal (mcp-json-get-string request "expected_drawing")
+                            ((= "unreadable" (car check))
+                             (setq stop-reason "READY_PENDING_UNREADABLE"))
+                            ((not (equal (mcp-json-get-string (setq request (cdr check))
+                                                              "expected_drawing")
                                          *mcp-worker-bound*))
                              (setq stop-reason "REQUEST_DRAWING_MISMATCH"))
                             (T
@@ -145,7 +181,9 @@
                                ((findfile (strcat files ".claimed.json"))
                                 (setq stop-reason "CLAIM_WITHOUT_RESULT")))
                              (setq *mcp-worker-request* "")
-                             (if (not stop-reason) (mcp-worker-heartbeat "idle" "")))))))))
+                             (if (not stop-reason) (mcp-worker-heartbeat "idle" ""))))))))
+                   ;; No marker: the request is complete or acknowledged; the heartbeat names none.
+                   (if (not (findfile pending)) (setq *mcp-worker-request* "")))
                  (if (> (- now last-heartbeat) 250)
                    (progn (mcp-worker-heartbeat "idle" "") (setq last-heartbeat now)))))
               (if (not stop-reason) (command-s "_.DELAY" 50)))

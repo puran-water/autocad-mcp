@@ -91,9 +91,20 @@ CLOSE_EXIT_WAIT_S = 60
 STOPPED_CLEAN_CLOSE_RULE = (
     "close of a job whose worker already stopped skips the save only when job observe's own "
     "readings show the job's drawing clean: worker heartbeat state stopped for the job's session "
-    "and drawing, integer DBMOD 0, no pcad-pending.json and no request id on the heartbeat; then "
+    "and drawing, integer DBMOD 0, no pcad-pending.json and no request id on the heartbeat (or "
+    "one proven cancelled before claim, ACKED_CANCEL_CLOSE_RULE); then "
     "the same owned-process guard, WM_CLOSE and close_requested record as a saving close. DBMOD "
     "non-zero, a pending request, an unreadable reading or another drawing refuses by name"
+)
+
+ACKED_CANCEL_CLOSE_RULE = (
+    "a request id on the stopped heartbeat does not refuse a stopped-clean close only when the "
+    "request never ran and was acknowledged: its acknowledge archive pcad-receipts/<id>.json "
+    "records the protocol-3 envelope for that id and this worker session with "
+    "cancelled_before_claim true and claimed false, and the disk still proves it now "
+    "(ipc_protocol.cancellation_proof: decision fence, cancelled envelope equal to the archived "
+    "one, no ready, claimed or result file). Any other id, a missing or unreadable archive, a "
+    "completed or claimed request refuses JOB_CLOSE_STOPPED_WORKER_PENDING_REQUEST"
 )
 
 
@@ -480,10 +491,11 @@ def stopped_clean_basis(record, state, directory):
             "JOB_CLOSE_STOPPED_WORKER_STATE_UNREADABLE: worker heartbeat "
             f"state={state.get('state')!r} dbmod={dbmod!r}; " + STOPPED_CLEAN_CLOSE_RULE
         )
-    if request_id:
+    cancelled = acknowledged_cancellation(directory, request_id, state) if request_id else None
+    if request_id and cancelled is None:
         raise RuntimeError(
             f"JOB_CLOSE_STOPPED_WORKER_PENDING_REQUEST: {request_id} (on the stopped heartbeat); "
-            + STOPPED_CLEAN_CLOSE_RULE
+            "no acknowledged cancel-before-claim proof for it; " + STOPPED_CLEAN_CLOSE_RULE
         )
     try:
         same = normalize_drawing(state.get("drawing")) == normalize_drawing(record["drawing"])
@@ -501,14 +513,47 @@ def stopped_clean_basis(record, state, directory):
             f"JOB_CLOSE_STOPPED_WORKER_DOCUMENT_MODIFIED: DBMOD {dbmod}; the stopped worker cannot "
             "save, so close refuses rather than discard; " + STOPPED_CLEAN_CLOSE_RULE
         )
-    return dict(
+    basis = dict(
         rule=STOPPED_CLEAN_CLOSE_RULE,
         worker={
             key: state.get(key)
             for key in ("session", "sequence", "reason", "drawing", "dbmod", "writestat",
-                        "cmdactive", "heartbeat_age_s")
+                        "cmdactive", "heartbeat_age_s", "request_id")
         },
         file=fingerprint(record["drawing"]),
+    )
+    if cancelled:
+        basis["cancelled_request"] = cancelled
+    return basis
+
+
+def acknowledged_cancellation(directory, request_id, state):
+    """The proof a stopped heartbeat's request never ran, else None (ACKED_CANCEL_CLOSE_RULE)."""
+    from autocad_mcp.ipc_protocol import PROTOCOL, cancellation_proof, paths, read_json
+
+    directory = Path(directory)
+    try:
+        files = paths(directory, request_id)
+        archived = read_json(directory / "pcad-receipts" / f"{request_id}.json")
+    except (OSError, ValueError, TypeError):
+        return None
+    pending = archived.get("pending") if isinstance(archived, dict) else None
+    if (
+        not isinstance(pending, dict)
+        or pending.get("protocol") != PROTOCOL
+        or pending.get("request_id") != request_id
+        or not state.get("session")
+        or pending.get("worker_session") != state.get("session")
+        or archived.get("cancelled_before_claim") is not True
+        or archived.get("claimed") is not False
+        or not cancellation_proof(directory, pending)
+    ):
+        return None
+    return dict(
+        rule=ACKED_CANCEL_CLOSE_RULE,
+        request_id=request_id,
+        acknowledged=str(directory / "pcad-receipts" / f"{request_id}.json"),
+        cancelled=str(files["cancelled"]),
     )
 
 
