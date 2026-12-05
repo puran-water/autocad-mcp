@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 import sys
 
+from autocad_mcp.ipc_protocol import remove_marker
+
 
 @contextmanager
 def ipc_lease(directory):
@@ -153,7 +155,7 @@ def acknowledge(directory, request_id):
         archive.mkdir(exist_ok=True)
         target = archive / f"{request_id}.json"
         target.write_text(json.dumps(state, indent=2))
-        (Path(directory) / "pcad-pending.json").unlink()
+        remove_marker(Path(directory) / "pcad-pending.json")
         return {"acknowledged": request_id, "archive": str(target)}
 
 

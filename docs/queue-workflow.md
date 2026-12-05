@@ -68,7 +68,12 @@ retains its payload and receipt, so callers can distinguish saved/partially comp
 operations from failures before execution.
 
 Completed pending markers may disappear between the worker's existence check and
-read. The worker treats that as normal archival, not a nil request. A sustained
+read. The worker treats that as normal archival, not a nil request. The reverse race
+also occurs: Windows refuses the server's delete while the idle worker reads the marker
+(WinError 32). The server retries only that sharing violation for a bounded time; if
+the marker still stays, the completed result is returned with `marker_retained` in its
+receipt, the marker remains the fence, and `acknowledge` clears it against the archived
+receipt (`ipc_protocol.MARKER_REMOVE_RULE`). Nothing is re-dispatched. A sustained
 native test found this race; release qualification must exercise repeated
 completion/archival and reconnects, not just a few successful pings.
 
