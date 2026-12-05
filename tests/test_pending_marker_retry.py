@@ -111,3 +111,15 @@ async def test_persistent_violation_keeps_the_result_and_the_fence(backend, monk
     acknowledge(backend._ipc_dir, rid)  # acknowledge retries the same way
     assert not inspect_pending(backend._ipc_dir)["pending"]
     assert (await backend._dispatch("ping", {})).ok
+
+
+async def test_other_unlink_error_keeps_the_result_and_the_fence(backend, monkeypatch):
+    def broken(self, missing_ok=False):
+        if self.name == "pcad-pending.json":
+            raise OSError(5, "io error")
+        return REAL_UNLINK(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", broken)
+    result = await backend._dispatch("ping", {})
+    assert result.ok and result.receipt["marker_retained"] is True
+    assert (await backend._dispatch("ping", {})).error == "IPC_UNCERTAIN_RECONCILE_REQUIRED"

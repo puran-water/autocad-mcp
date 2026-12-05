@@ -19,11 +19,12 @@ PROTOCOL = 3
 
 # The idle native worker re-reads pcad-pending.json about every 50 ms (mcp_worker.lsp)
 # and Windows refuses DeleteFile while that read holds the file (WinError 32). A
-# completed request's marker removal therefore retries a sharing violation for a
-# bounded time; it never retries anything else and never re-dispatches a request.
+# completed request's marker removal therefore retries a PermissionError (WinError 32
+# sharing violation, or WinError 5 while a delete is pending) for a bounded time; it
+# never retries another OSError and never re-dispatches a request.
 MARKER_REMOVE_RULE = (
     "pcad-pending.json is removed with remove_marker: a PermissionError (Windows sharing "
-    "violation while the worker reads the marker) is retried every MARKER_REMOVE_INTERVAL_S "
+    "violation or delete-pending access denial while the worker reads the marker) is retried every MARKER_REMOVE_INTERVAL_S "
     "for at most MARKER_REMOVE_BUDGET_S; any other OSError, or the budget spent, is raised "
     "to the caller unchanged. A completed dispatch whose marker could not be removed keeps "
     "its result, leaves the marker as the fence and archives <id>.marker-retained.json; "
@@ -59,7 +60,7 @@ def publish(path: Path, data: dict):
 
 def remove_marker(path: Path, *, budget_s: float | None = None,
                   interval_s: float | None = None, sleep=time.sleep) -> int:
-    """Remove a marker file; retry only a sharing violation, within a bounded budget.
+    """Remove a marker file; retry only a PermissionError, within a bounded budget.
 
     Returns the number of retries used. A missing file is already removed.
     """
