@@ -19,7 +19,9 @@ import structlog
 from autocad_mcp.backends.base import AutoCADBackend, BackendCapabilities, CommandResult
 from autocad_mcp.desktop import ipc_lease, inspect_pending
 from autocad_mcp.config import AUTOLOAD_DISPATCHER, IPC_DIR, IPC_LONG_TIMEOUT, IPC_TIMEOUT, LISP_DIR
-from autocad_mcp.ipc_protocol import PROTOCOL, cancel_unclaimed, paths, publish, read_json
+from autocad_mcp.ipc_protocol import (
+    PROTOCOL, cancel_unclaimed, paths, publish, read_json, remove_marker,
+)
 from autocad_mcp.native_input import post_expression
 from autocad_mcp.build import LOADED, require_unchanged, qualification
 
@@ -234,7 +236,6 @@ class FileIPCBackend(AutoCADBackend):
         publish(files["ready"], payload)
         archive = self._ipc_dir / "pcad-receipts"
         archive.mkdir(exist_ok=True)
-        completed = False
         delivery = None
         try:
             try:
@@ -271,14 +272,16 @@ class FileIPCBackend(AutoCADBackend):
                                     payload={"request_id": request_id},
                                 ), True
                             publish(archive / f"{request_id}.json", data)
-                            completed = True
+                            receipt = {'request_id':request_id, 'protocol':PROTOCOL,
+                                       'archive':str(archive/f'{request_id}.json'),
+                                       'delivery':delivery}
+                            receipt.update(self._remove_completed_marker(
+                                pending_file, archive, request_id))
                             return CommandResult(
                                 ok=data.get("ok", False),
                                 payload=data.get("payload"),
                                 error=data.get("error"),
-                                receipt={'request_id':request_id, 'protocol':PROTOCOL,
-                                         'archive':str(archive/f'{request_id}.json'),
-                                         'delivery':delivery},
+                                receipt=receipt,
                             ), True
                     except (ValueError, OSError):
                         pass
@@ -304,10 +307,33 @@ class FileIPCBackend(AutoCADBackend):
                     return CommandResult(ok=False, error=error, payload=receipt), not cancelled
                 await asyncio.sleep(POLL_INTERVAL)
         finally:
-            if completed:
-                pending_file.unlink(missing_ok=True)
             # Keep ready/claim/cancellation/result evidence even on process cancellation.
-            # An unresolved pending marker fences every other client until reconciled.
+            # An unresolved pending marker fences every other client until reconciled;
+            # a completed request clears it in _remove_completed_marker.
+            pass
+
+    @staticmethod
+    def _remove_completed_marker(pending_file: Path, archive: Path, request_id: str) -> dict:
+        """Clear a completed request's fence; keep the result if Windows holds it.
+
+        The idle worker's re-read can hold pcad-pending.json (WinError 32). The
+        request is complete and archived, so a bounded retry is safe; a marker that
+        stays is reported, archived and left as the fence for acknowledge
+        (ipc_protocol.MARKER_REMOVE_RULE). Nothing is re-dispatched.
+        """
+        try:
+            retries = remove_marker(pending_file)
+        except OSError as exc:
+            log.warning("pending_marker_retained", request_id=request_id, error=str(exc))
+            note = {"request_id": request_id, "protocol": PROTOCOL,
+                    "state": "completed_marker_retained", "error": str(exc)}
+            try:
+                publish(archive / f"{request_id}.marker-retained.json", note)
+            except OSError:
+                pass
+            return {"marker_retained": True, "marker_error": str(exc),
+                    "next": "acknowledge this request_id before the next dispatch"}
+        return {"marker_retries": retries} if retries else {}
 
     def _type_dispatch_trigger(self, request_id: str):
         """Bootstrap per document, then invoke only this request. No second trigger."""

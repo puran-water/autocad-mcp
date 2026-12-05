@@ -10,10 +10,27 @@ prevents old, rename-only dispatchers from claiming a fenced request.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import re
+import time
 
 PROTOCOL = 3
+
+# The idle native worker re-reads pcad-pending.json about every 50 ms (mcp_worker.lsp)
+# and Windows refuses DeleteFile while that read holds the file (WinError 32). A
+# completed request's marker removal therefore retries a sharing violation for a
+# bounded time; it never retries anything else and never re-dispatches a request.
+MARKER_REMOVE_RULE = (
+    "pcad-pending.json is removed with remove_marker: a PermissionError (Windows sharing "
+    "violation while the worker reads the marker) is retried every MARKER_REMOVE_INTERVAL_S "
+    "for at most MARKER_REMOVE_BUDGET_S; any other OSError, or the budget spent, is raised "
+    "to the caller unchanged. A completed dispatch whose marker could not be removed keeps "
+    "its result, leaves the marker as the fence and archives <id>.marker-retained.json; "
+    "acknowledge then clears it against the archived receipt."
+)
+MARKER_REMOVE_BUDGET_S = 2.0
+MARKER_REMOVE_INTERVAL_S = 0.05
 
 
 def paths(directory: Path, request_id: str) -> dict[str, Path]:
@@ -38,6 +55,32 @@ def publish(path: Path, data: dict):
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(data, ensure_ascii=True), encoding="utf-8")
     temporary.replace(path)
+
+
+def remove_marker(path: Path, *, budget_s: float | None = None,
+                  interval_s: float | None = None, sleep=time.sleep) -> int:
+    """Remove a marker file; retry only a sharing violation, within a bounded budget.
+
+    Returns the number of retries used. A missing file is already removed.
+    """
+    budget = MARKER_REMOVE_BUDGET_S if budget_s is None else budget_s
+    interval = MARKER_REMOVE_INTERVAL_S if interval_s is None else interval_s
+    for value in (budget, interval):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError("INVALID_MARKER_REMOVE_BUDGET")
+    if budget < 0 or interval <= 0:
+        raise ValueError("INVALID_MARKER_REMOVE_BUDGET")
+    deadline = time.monotonic() + budget
+    retries = 0
+    while True:
+        try:
+            Path(path).unlink(missing_ok=True)
+            return retries
+        except PermissionError:
+            if time.monotonic() + interval > deadline:
+                raise
+            retries += 1
+            sleep(interval)
 
 
 def move_unclaimed(directory: Path, request_id: str, state: str) -> bool:
