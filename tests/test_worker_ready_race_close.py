@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 import autocad_mcp.desktop as desktop
-from autocad_mcp.ipc_protocol import PROTOCOL, cancel_unclaimed, paths, publish
+from autocad_mcp.ipc_protocol import PROTOCOL, cancel_unclaimed, move_unclaimed, paths, publish
 from tests.test_job_close_stopped_clean import HWND, SESSION, close, job_env  # noqa: F401
 
 REAL_INSPECT, REAL_LEASE = desktop.inspect_pending, desktop.ipc_lease
@@ -50,7 +50,7 @@ def test_acknowledged_cancel_before_claim_closes_the_stopped_clean_job(job_env, 
     assert basis["worker"]["request_id"] == REQUEST
     proof = basis["cancelled_request"]
     assert proof["request_id"] == REQUEST and proof["rule"] == job_env.job.ACKED_CANCEL_CLOSE_RULE
-    assert proof["acknowledged"].endswith(f"pcad-receipts/{REQUEST}.json")
+    assert Path(proof["acknowledged"]).parts[-2:] == ("pcad-receipts", f"{REQUEST}.json")
 
 
 def _claimed_later(d, mp):
@@ -72,10 +72,31 @@ def _archive_not_cancelled(d, mp):
 
 
 def _completed_result_archive(d, mp):
-    # A completed request archives its result under the same name: never a cancel proof.
+    # A result archive under the same name, over a cancelled request: never a cancel proof.
     cancelled_and_acknowledged(d, mp)
     (d / "pcad-receipts" / f"{REQUEST}.json").write_text(
         json.dumps({"request_id": REQUEST, "ok": True, "payload": "done"}))
+
+
+def _completed_and_acknowledged(d, mp):
+    # The real completion sequence: claim, result, result archive, then acknowledge.
+    mp.setattr(desktop, "inspect_pending", REAL_INSPECT)
+    mp.setattr(desktop, "ipc_lease", REAL_LEASE)
+    envelope = dict(protocol=PROTOCOL, request_id=REQUEST, command="x", params={}, ts=1.0,
+                    worker_session=SESSION, expected_drawing="C:/JOB.DWG")
+    publish(d / "pcad-pending.json", envelope)
+    publish(paths(d, REQUEST)["ready"], envelope)
+    assert move_unclaimed(d, REQUEST, "claimed")
+    result = {"request_id": REQUEST, "ok": True, "payload": "done"}
+    publish(paths(d, REQUEST)["result"], result)
+    (d / "pcad-receipts").mkdir()
+    publish(d / "pcad-receipts" / f"{REQUEST}.json", result)
+    desktop.acknowledge(d, REQUEST)
+
+
+def _result_appears(d, mp):
+    cancelled_and_acknowledged(d, mp)
+    publish(paths(d, REQUEST)["result"], {"request_id": REQUEST, "ok": True})
 
 
 def _cancelled_envelope_differs(d, mp):
@@ -99,9 +120,11 @@ def _unreadable_archive(d, mp):
     "setup",
     [_claimed_later, _ready_back, _archive_not_cancelled, _completed_result_archive,
      _cancelled_envelope_differs, _other_session, _unreadable_archive,
+     _completed_and_acknowledged, _result_appears,
      lambda d, mp: (d / "pcad-receipts").mkdir()],
     ids=["claimed", "ready-back", "archive-not-cancelled", "completed-result", "envelope-differs",
-         "other-session", "unreadable-archive", "no-archive"],
+         "other-session", "unreadable-archive", "no-archive", "completed-and-acknowledged",
+         "result-appears"],
 )
 def test_heartbeat_request_without_a_standing_cancel_proof_refuses(job_env, monkeypatch, setup):
     setup(job_env.tmp_path, monkeypatch)
@@ -110,6 +133,14 @@ def test_heartbeat_request_without_a_standing_cancel_proof_refuses(job_env, monk
         close(job_env)
     assert job_env.calls == []
     assert json.loads(job_env.path.read_text())["state"] == "launched_awaiting_native_identity"
+
+
+def test_modified_drawing_refuses_even_with_a_cancel_proof(job_env, monkeypatch):
+    cancelled_and_acknowledged(job_env.tmp_path, monkeypatch)
+    job_env.heartbeat.update(reason="READY_PENDING_MISMATCH", request_id=REQUEST, dbmod=1)
+    with pytest.raises(RuntimeError, match="DOCUMENT_MODIFIED: DBMOD 1"):
+        close(job_env)
+    assert job_env.calls == []
 
 
 def test_unacknowledged_cancel_still_refuses_on_the_marker(job_env, monkeypatch):
@@ -154,7 +185,9 @@ def test_worker_rereads_before_ready_pending_mismatch():
     assert "text (if (findfile ready) (mcp-read-file-lines ready))" in check
     assert '(equal (mcp-json-get-string request "request_id") id)' in check
     # Mismatch only after the bounded tries, with a delay between them, inside the pickup window.
-    assert '((>= tries *mcp-worker-ready-tries*) (setq verdict (list "mismatch")))' in check
+    assert ('((>= tries *mcp-worker-ready-tries*)\n'
+            '       (setq verdict (list (if (and request text) "mismatch" "unreadable"))))') in check
+    assert '((= "unreadable" (car check))\n                             (setq stop-reason "READY_PENDING_UNREADABLE"))' in run
     assert '(T (command-s "_.DELAY" *mcp-worker-ready-delay-ms*))' in check
     tries, delay = 10, 50
     assert f"(setq *mcp-worker-ready-tries* {tries} *mcp-worker-ready-delay-ms* {delay})" in WORKER
@@ -168,6 +201,8 @@ def test_worker_rereads_before_ready_pending_mismatch():
     assert "(mcp-json-get-string (setq request (cdr check))" in run
     assert run.index("(mcp-worker-ready-check") < run.index("(mcp-dispatch-v3 *mcp-worker-request*)")
     assert "check)" in run.split("\n")[2]  # declared local in mcp-worker-run
+    # With no marker the heartbeat names no request (a cancelled, acknowledged id is not kept).
+    assert '(if (not (findfile pending)) (setq *mcp-worker-request* "")))' in run
 
 
 def test_worker_parentheses_balance():

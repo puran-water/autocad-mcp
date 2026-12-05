@@ -41,9 +41,11 @@ DBMOD non-zero, a pending request, an unreadable reading or another drawing refu
 by name (`JOB_CLOSE_STOPPED_WORKER_*`; `native_job.STOPPED_CLEAN_CLOSE_RULE`).
 
 The worker compares `pcad-pending.json` with the request's ready envelope before it
-claims. A differing read is re-read (10 tries, 50 ms apart) before it stops
-`READY_PENDING_MISMATCH`; a pending or ready file that disappears meanwhile is a
-cancelled request and is not dispatched (`mcp_worker.lsp` READY_REREAD_RULE).
+claims. Both are read up to 10 times, with 50 ms between reads, before it stops
+`READY_PENDING_MISMATCH` (complete reads that differ) or `READY_PENDING_UNREADABLE`
+(a read still failing); a pending or ready file that disappears meanwhile is a
+cancelled request and is not dispatched (`mcp_worker.lsp` READY_REREAD_RULE). With no
+`pcad-pending.json`, the heartbeat names no request.
 
 `system.job open` does launch, wait, attach and a dispatcher ping in one call:
 `{action: "open", drawing, template?, ipc_dir?, executable?, timeout_s?}`. A
