@@ -31,6 +31,7 @@ NATIVE_TESTS = (RUNTIME / "tests/native/resources.lsp").as_posix()
 ACADLT = os.environ.get("AUTOCAD_QUAL_ACADLT", "C:/Program Files/Autodesk/AutoCAD LT 2027/acadlt.exe")
 # AutoCAD LT processes a person is using: never a target of this harness
 OWNER_PIDS = {int(x) for x in os.environ.get("AUTOCAD_QUAL_OWNER_PIDS", "").split(",") if x.strip()}
+# an empty set makes the owner checks vacuous; main() records it in FACTS so a receipt does not overstate them
 J1_DRAW = (R / "J1" / "QUAL-J1.dwg").as_posix()
 J1_IPC = (R / "ipc-j1").as_posix()
 J1_JOB = (R / "ipc-j1" / "job.json").as_posix()
@@ -201,7 +202,7 @@ async def identity(s, drawing):
 # PLOT_PAPER_UNITS_RULE on a real sheet: the J1 A3 layouts plot as extents or window, so their extents check reports
 # "skipped". This sheet is an ISO A3 mm layout plotted as its layout at 1:1 with a border, a title block and text, so
 # the tool's own plot must report extents_check "pass", count its plottable entities and verify the rendering.
-EXTENTS_SHEET = """(progn
+EXTENTS_SHEET = """((lambda (/ doc lo media w h b n seg tx o)
  (setq doc (vla-get-ActiveDocument (vlax-get-acad-object)))
  (vla-Add (vla-get-Layouts doc) "QUAL-EXTENTS")
  (setq lo (vla-Item (vla-get-Layouts doc) "QUAL-EXTENTS"))
@@ -216,13 +217,24 @@ EXTENTS_SHEET = """(progn
  (foreach seg (list (list 10.0 10.0 (- w 10.0) 10.0) (list (- w 10.0) 10.0 (- w 10.0) (- h 10.0))
                     (list (- w 10.0) (- h 10.0) 10.0 (- h 10.0)) (list 10.0 (- h 10.0) 10.0 10.0)
                     (list (- w 190.0) 10.0 (- w 190.0) 50.0) (list (- w 190.0) 50.0 (- w 10.0) 50.0))
-   (vla-AddLine b (vlax-3d-point (list (nth 0 seg) (nth 1 seg) 0.0)) (vlax-3d-point (list (nth 2 seg) (nth 3 seg) 0.0)))
-   (setq n (1+ n)))
+   (setq o (vla-AddLine b (vlax-3d-point (list (nth 0 seg) (nth 1 seg) 0.0)) (vlax-3d-point (list (nth 2 seg) (nth 3 seg) 0.0))))
+   (vla-put-Layer o "0") (setq n (1+ n)))
  (foreach tx (list (list "QUALIFICATION SHEET - EXTENTS CHECK" (- w 180.0) 35.0)
                    (list "ISO A3 mm, LAYOUT 1:1" (- w 180.0) 20.0) (list "NOT A DRAWING" 30.0 30.0))
-   (vla-AddText b (car tx) (vlax-3d-point (list (cadr tx) (caddr tx) 0.0)) 5.0) (setq n (1+ n)))
- (vla-AddCircle b (vlax-3d-point (list (/ w 2.0) (/ h 2.0) 0.0)) 60.0) (setq n (1+ n))
- (list (vla-get-CanonicalMediaName lo) (vla-get-PaperUnits lo) w h n))"""
+   (setq o (vla-AddText b (car tx) (vlax-3d-point (list (cadr tx) (caddr tx) 0.0)) 5.0)) (vla-put-Layer o "0") (setq n (1+ n)))
+ (setq o (vla-AddCircle b (vlax-3d-point (list (/ w 2.0) (/ h 2.0) 0.0)) 60.0)) (vla-put-Layer o "0") (setq n (1+ n))
+ (list (vla-get-CanonicalMediaName lo) (vla-get-PaperUnits lo) w h n)))"""
+
+# Evidence only (no check): whether AutoCAD LT accepts a plot offset on a layout-type sheet and reads it back.
+ORIGIN_PROBE = """((lambda (/ lo r a)
+ (setq lo (vla-Item (vla-get-Layouts (vla-get-ActiveDocument (vlax-get-acad-object))) "QUAL-EXTENTS"))
+ (setq r (vl-catch-all-apply 'vla-put-PlotOrigin
+   (list lo (vlax-make-variant (vlax-safearray-fill (vlax-make-safearray vlax-vbDouble '(0 . 1)) '(5.0 5.0))))))
+ (setq a (vlax-safearray->list (vlax-variant-value (vla-get-PlotOrigin lo))))
+ (vl-catch-all-apply 'vla-put-PlotOrigin
+   (list lo (vlax-make-variant (vlax-safearray-fill (vlax-make-safearray vlax-vbDouble '(0 . 1)) '(0.0 0.0)))))
+ (list (if (vl-catch-all-error-p r) (vl-catch-all-error-message r) "put ok") a
+       (vlax-safearray->list (vlax-variant-value (vla-get-PlotOrigin lo))))))"""
 
 
 async def extents_pass_sheet(s):
@@ -230,7 +242,11 @@ async def extents_pass_sheet(s):
     STEP = "J2-extents-pass"
     made = payload(await call(s, "system", "execute_lisp", {"code": EXTENTS_SHEET}))
     log(f"extents sheet made: {made}")
-    await call(s, "system", "revision", {"action": "preflight", "drawing": J2_DRAW})
+    pre = payload(await call(s, "system", "revision", {"action": "preflight", "drawing": J2_DRAW})) or {}
+    row = [lo for lo in pre.get("layouts", []) if lo.get("name") == "QUAL-EXTENTS"]
+    check(len(row) == 1 and row[0].get("style_status") in ("available", "not_required")
+          and sorted(round(x) for x in row[0].get("paper_mm", [0, 0])) == [297, 420],
+          "real sheet: preflight lists it as A3 with a usable plot style", row)
     out = (Path(J2_DRAW).parent / "extents-pass.pdf").as_posix()
     v = await call(s, "system", "revision", {"action": "plot", "drawing": J2_DRAW, "layout": "QUAL-EXTENTS",
                                              "path": out}, timeout=300)
@@ -244,7 +260,8 @@ async def extents_pass_sheet(s):
           and (pl.get("draw_operators_required") or 0) >= 3, "real sheet: rendering verified against its entity count", facts)
     FACTS["extents_pass_sheet"] = facts
     FACTS["layouts_plotted"].append("QUAL-EXTENTS")
-    STEP = "J2-native-resources"
+    FACTS["layout_sheet_origin_probe"] = payload(await call(s, "system", "execute_lisp", {"code": ORIGIN_PROBE}))
+    log(f"layout-type sheet plot offset probe (evidence, no check): {FACTS['layout_sheet_origin_probe']}")
 
 
 # ---------------------------------------------------------------- job 1: the full multi-layout qualification
@@ -640,6 +657,9 @@ async def refusals_without_launch():
 
 
 async def main():
+    FACTS["owner_pids_checked"] = sorted(OWNER_PIDS)
+    if not OWNER_PIDS:
+        log("NOTE AUTOCAD_QUAL_OWNER_PIDS is empty: the owner checks are vacuous")
     try:
         await job1()
         await job2()

@@ -225,8 +225,15 @@ def test_lisp_passes_preflight_and_native_qualification_covers_the_case():
 def test_layout_sheet_restores_neither_centring_nor_origin():
     """Qualification 2026-12-05: AutoCAD LT 2027 refuses CenterPlot on a layout-type sheet ("Invalid input")."""
     keys = body_of("pcad:plot-settings-keys")
-    guard = keys.index('(/= (cdr (assoc "type" saved)) 5)')
-    assert guard < keys.index('"center"') and guard < keys.index("'(\"origin\")"), "centre/origin only off acLayout"
+    start = keys.rindex("(if ", 0, keys.index('(/= (cdr (assoc "type" saved)) 5)'))
+    depth, end = 0, start
+    for end, ch in enumerate(keys[start:], start):
+        depth += {"(": 1, ")": -1}.get(ch, 0)
+        if depth == 0:
+            break
+    guarded, outside = keys[start:end + 1], keys[:start] + keys[end + 1:]
+    assert '"center"' in guarded and "'(\"origin\")" in guarded, "centre and origin only off acLayout"
+    assert '"center"' not in outside and '"origin"' not in outside
     native = body_of("pcad-test:plot-units", NATIVE)
     assert "vla-put-CenterPlot" not in native, "the native setup must not put CenterPlot on its layout sheet"
     assert "a layout-type sheet restores neither centring nor origin" in native
