@@ -510,6 +510,9 @@
 ;; the settings before the refresh and puts back every one that moved, for every caller; a setting that will
 ;; not return refuses PLOT_SETTINGS_NOT_RESTORED. Computed values are neither restored nor compared: the
 ;; custom scale when a standard scale is used, the standard scale when it is not, the origin when centred.
+;; A sheet plotted as its layout (PlotType acLayout) has neither centring nor origin restored or compared: AutoCAD LT
+;; 2027 refuses CenterPlot there ("Automation Error. Invalid input", qualification 2026-12-05), and the plot path
+;; does not move either setting.
 (defun pcad:plot-settings (lo / cn cd)
   (vla-GetCustomScale lo 'cn 'cd)
   (list (cons "media" (vla-get-CanonicalMediaName lo)) (cons "units" (vla-get-PaperUnits lo))
@@ -521,8 +524,8 @@
   ;; restore order: media and units first, the scale flag before the scale it selects
   (append '("media" "units" "rotation" "type" "use_standard")
           (if (= (cdr (assoc "use_standard" saved)) :vlax-true) '("standard") '("custom"))
-          '("center")
-          (if (= (cdr (assoc "center" saved)) :vlax-false) '("origin"))))
+          (if (/= (cdr (assoc "type" saved)) 5)
+            (cons "center" (if (= (cdr (assoc "center" saved)) :vlax-false) '("origin"))))))
 (defun pcad:plot-settings-pick (settings keys) (mapcar '(lambda (k) (assoc k settings)) keys))
 (defun pcad:plot-setting-put (lo k v)
   (cond ((= k "media") (vla-put-CanonicalMediaName lo v))

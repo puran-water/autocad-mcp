@@ -220,3 +220,17 @@ def test_lisp_passes_preflight_and_native_qualification_covers_the_case():
                   "moved settings are put back", "preflight leaves the layout's plot settings",
                   "inventory leaves the layout's plot settings"):
         assert label in native
+
+
+def test_layout_sheet_restores_neither_centring_nor_origin():
+    """Qualification 2026-12-05: AutoCAD LT 2027 refuses CenterPlot on a layout-type sheet ("Invalid input")."""
+    keys = body_of("pcad:plot-settings-keys")
+    guard = keys.index('(/= (cdr (assoc "type" saved)) 5)')
+    assert guard < keys.index('"center"') and guard < keys.index("'(\"origin\")"), "centre/origin only off acLayout"
+    native = body_of("pcad-test:plot-units", NATIVE)
+    assert "vla-put-CenterPlot" not in native, "the native setup must not put CenterPlot on its layout sheet"
+    assert "a layout-type sheet restores neither centring nor origin" in native
+    assert native.count("(pcad-test:check ") == 12
+    harness = (ROOT / "scripts" / "qual" / "qualify.py").read_text(encoding="utf-8")
+    assert 'p.get("count") == 12, "native plot-units checks 12/12"' in harness
+    assert '"real sheet: extents check passes"' in harness

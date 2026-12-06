@@ -97,7 +97,8 @@
 
 ;;; PLOT_SETTINGS_RULE / PLOT_EXTENTS_RULE (field case 2026-12-05: mm sheets plotted blank in inches).
 ;;; A disposable paper layout drawn in mm: inch paper units refuse PLOT_EXTENTS_OFF_SHEET with no PDF and
-;;; leave the layout's settings as they were; mm paper units plot, and survive the device refresh.
+;;; leave the layout's settings as they were; mm paper units plot, and survive the device refresh. CenterPlot is not
+;;; set: AutoCAD LT 2027 refuses it on a layout-type sheet ("Automation Error. Invalid input", qualification 2026-12-05).
 (defun pcad-test:plot-units (path / doc lo media w h reply before moved)
   (setq pcad-test:passed nil doc (vla-get-ActiveDocument (vlax-get-acad-object)))
   (pcad:require (not (findfile path)) "TEST_OUTPUT_MUST_BE_NEW")
@@ -110,13 +111,15 @@
   (vla-put-CanonicalMediaName lo
     (cond ((car (vl-remove-if-not '(lambda (m) (wcmatch (strcase m) "ISO*A3*MM*")) media))) (T (car media))))
   (vla-put-PaperUnits lo 1) (vla-put-PlotType lo 5) (vla-put-PlotRotation lo 0)
-  (vla-put-UseStandardScale lo :vlax-true) (vla-put-StandardScale lo 16) (vla-put-CenterPlot lo :vlax-false)
+  (vla-put-UseStandardScale lo :vlax-true) (vla-put-StandardScale lo 16)
   (vla-put-PlotWithPlotStyles lo :vlax-true) (vla-put-StyleSheet lo "monochrome.ctb")
   (vla-GetPaperSize lo 'w 'h)
   (vla-AddLine (vla-get-Block lo) (vlax-3d-point (list 10.0 10.0 0.0)) (vlax-3d-point (list (- w 10.0) (- h 10.0) 0.0)))
   (vla-AddText (vla-get-Block lo) "PLOT UNITS TEST ONLY" (vlax-3d-point '(20.0 20.0 0.0)) 5.0)
   ;; PLOT_SETTINGS_RULE: a moved setting is put back, and the read-only callers leave the layout as it was
   (setq before (pcad:plot-settings lo))
+  (pcad-test:check (not (or (member "center" (pcad:plot-settings-keys before)) (member "origin" (pcad:plot-settings-keys before))))
+    "a layout-type sheet restores neither centring nor origin")
   (vla-put-PaperUnits lo 0) (vla-put-PlotRotation lo 1) (vla-put-StandardScale lo 0)
   (setq moved (pcad:plot-settings-put lo before))
   (pcad-test:check (and (member "units" moved) (member "rotation" moved) (member "standard" moved)) "moved settings are named")
