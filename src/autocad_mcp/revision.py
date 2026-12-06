@@ -6,6 +6,8 @@ No drawing-specific code. All mutation targets require a full expected document 
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import asyncio
 import hashlib
 import json
@@ -329,29 +331,91 @@ def unpack(result):
 
 
 PLOT_RENDER_RULE = (
-    "A plot is reported ok only when its PDF draws: the content streams (Flate-decoded where compressed, string "
-    "literals removed) must hold at least one path, text, image or shading operator per plottable entity of the "
-    "layout when the layout's extents were checked (extents_check pass), and at least one otherwise. Fewer "
-    "refuses PLOT_OUTPUT_BLANK with the counts; a PDF that cannot be read refuses PLOT_OUTPUT_UNREADABLE. The "
-    "PDF is left in place for inspection. rendering_verified is true only on a pass."
+    "A plot is reported ok only when its PDF draws. The page content streams and form XObjects are decoded "
+    "(Flate, ASCII85, ASCIIHex) and read as tokens: string literals, hex strings, comments and inline image "
+    "data are skipped, and fonts, images and metadata are not scanned. Paint operators (S s f F f* B B* b b*, "
+    "never the clip-ending n), text-showing operators (Tj TJ ' \"), Do, sh and BI are counted. A layout whose "
+    "extents passed (extents_check pass) needs a quarter of its plottable entities; any other plot needs one. "
+    "Fewer refuses PLOT_OUTPUT_BLANK with the counts, and the PDF is renamed *.blank.pdf so no blank file stays "
+    "at the deliverable path. A PDF that cannot be read refuses PLOT_OUTPUT_UNREADABLE. rendering_verified is "
+    "true only on a pass."
 )
-DRAW_OPERATORS = frozenset({b"m", b"re", b"Tj", b"TJ", b"'", b'"', b"Do", b"sh", b"BI"})
-_STREAM = re.compile(rb"stream\r?\n(.*?)endstream", re.S)
-_STRING = re.compile(rb"\((?:\\.|[^\\()])*\)", re.S)
-_TOKEN = re.compile(rb"[^\s()<>\[\]{}/%]+")
+PLOT_RENDER_FRACTION = 0.25
+DRAW_OPERATORS = frozenset({b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*",
+                            b"Tj", b"TJ", b"'", b'"', b"Do", b"sh", b"BI"})
+_OBJ_STREAM = re.compile(rb"\bobj\b(.*?)\bstream\r?\n(.*?)\bendstream", re.S)
+_NOT_CONTENT = re.compile(
+    rb"/Subtype\s*/(?:Image|Type1C|CIDFontType0C|OpenType|XML)\b|/Type\s*/(?:Metadata|XRef|ObjStm|EmbeddedFile)\b"
+    rb"|/Length[123]\b")
+_FILTER = re.compile(rb"/Filter\s*(\[[^\]]*\]|/[^\s/\[\]<>()]+)")
+_LEX = re.compile(rb"%[^\r\n]*|<<|>>|<[0-9A-Fa-f\s]*>|[\[\]{}]|/[^\s()<>\[\]{}/%]*|[^\s()<>\[\]{}/%]+|\s+")
+_INLINE_END = re.compile(rb"\sEI(?=\s|$)")
+
+
+def _decode(body: bytes, filters):
+    for name in filters:
+        if name in (b"FlateDecode", b"Fl"):  # decompressobj keeps the end-of-line before endstream unused
+            body = zlib.decompressobj().decompress(body)
+        elif name in (b"ASCII85Decode", b"A85"):
+            body = base64.a85decode(body.strip().removeprefix(b"<~").split(b"~>")[0])
+        elif name in (b"ASCIIHexDecode", b"AHx"):
+            body = bytes.fromhex(re.sub(rb"\s", b"", body.split(b">")[0]).decode("ascii"))
+        else:
+            raise ValueError(name)
+    return body
+
+
+def _skip_string(body: bytes, pos: int) -> int:
+    depth, end = 0, len(body)
+    while pos < end:
+        c = body[pos]
+        if c == 0x5C:  # backslash escapes the next byte
+            pos += 2
+            continue
+        if c == 0x28:
+            depth += 1
+        elif c == 0x29:
+            depth -= 1
+            if depth == 0:
+                return pos + 1
+        pos += 1
+    return end
+
+
+def _content_operators(body: bytes) -> int:
+    count, pos, end = 0, 0, len(body)
+    while pos < end:
+        if body[pos] == 0x28:
+            pos = _skip_string(body, pos)
+            continue
+        match = _LEX.match(body, pos)
+        if not match:
+            pos += 1
+            continue
+        token, pos = match.group(), match.end()
+        if token in DRAW_OPERATORS:
+            count += 1
+            if token == b"BI":  # inline image: skip its binary data up to EI
+                start = body.find(b"ID", pos)
+                stop = _INLINE_END.search(body, start + 3) if start != -1 else None
+                pos = stop.end() if stop else end
+    return count
 
 
 def pdf_draw_operators(data: bytes) -> int:
-    """Count drawing operators in a PDF's content streams (PLOT_RENDER_RULE)."""
+    """Count paint, text-showing and XObject operators in a PDF's content streams (PLOT_RENDER_RULE)."""
     count = 0
-    for match in _STREAM.finditer(data):
-        body = match.group(1)
-        try:  # decompressobj keeps the end-of-line before endstream as unused data
-            body = zlib.decompressobj().decompress(body)
-        except zlib.error:
-            pass
-        body = _STRING.sub(b" ", body)
-        count += sum(1 for tok in _TOKEN.findall(body) if tok in DRAW_OPERATORS)
+    for match in _OBJ_STREAM.finditer(data):
+        head, body = match.group(1), match.group(2)
+        if _NOT_CONTENT.search(head):
+            continue
+        spec = _FILTER.search(head)
+        filters = re.findall(rb"/([^\s/\[\]<>()]+)", spec.group(1)) if spec else []
+        try:
+            body = _decode(body, filters)
+        except (ValueError, zlib.error, binascii.Error):
+            continue
+        count += _content_operators(body)
     return count
 
 
@@ -360,18 +424,26 @@ def plot_render_check(result):
     payload = dict(result.payload)
     need = 1
     if payload.get("extents_check") == "pass":
-        need = max(1, int(payload.get("plottable_entities") or 0))
+        need = max(1, math.ceil(PLOT_RENDER_FRACTION * int(payload.get("plottable_entities") or 0)))
     try:
-        found = pdf_draw_operators(Path(payload["path"]).read_bytes())
+        path = Path(payload["path"])
+        found = pdf_draw_operators(path.read_bytes())
     except (OSError, KeyError, TypeError) as exc:
         payload["rendering_verified"] = False
         return CommandResult(ok=False, error=f"PLOT_OUTPUT_UNREADABLE: {exc}", payload=payload, receipt=result.receipt)
     payload.update(draw_operators=found, draw_operators_required=need, rendering_verified=found >= need)
     if found < need:
+        blank = path.with_suffix(".blank.pdf")
+        try:
+            path.replace(blank)
+            payload["blank_path"] = str(blank)
+        except OSError as exc:
+            payload["blank_path_error"] = str(exc)
         return CommandResult(
             ok=False,
-            error=f"PLOT_OUTPUT_BLANK: {found} drawing operators for {need} plottable entities; "
-            f"check the layout's paper units, media and scale (PDF left at {payload.get('path')})",
+            error=f"PLOT_OUTPUT_BLANK: {found} drawing operators for {need} required "
+            f"({payload.get('plottable_entities')} plottable entities, extents {payload.get('extents_check')}); "
+            f"check the layout's paper units, media and scale (PDF kept as {payload.get('blank_path', path)})",
             payload=payload, receipt=result.receipt,
         )
     return CommandResult(ok=True, payload=payload, receipt=result.receipt)

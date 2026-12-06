@@ -165,13 +165,18 @@
     ((not known) "unverified")
     ((member (strcase style) (mapcar 'strcase names)) "available")
     (T "missing")))
-(defun pcad:plot-style-check (lo / names known style enabled)
-  (setq style (vla-get-StyleSheet lo) enabled (= (vla-get-PlotWithPlotStyles lo) :vlax-true)
+(defun pcad:plot-style-check (lo / saved names known style enabled moved)
+  ;; PLOT_SETTINGS_RULE: the catalog read refreshes the device, so the layout's plot settings are saved
+  ;; before it and put back after it for every caller (plot, preflight, inventory, export).
+  (setq saved (pcad:plot-settings lo)
+        style (vla-get-StyleSheet lo) enabled (= (vla-get-PlotWithPlotStyles lo) :vlax-true)
         names (vl-catch-all-apply 'pcad:plot-style-names (list lo))
-        known (not (vl-catch-all-error-p names)))
+        known (not (vl-catch-all-error-p names))
+        moved (pcad:plot-settings-put lo saved))
   (if (not known) (setq names nil))
   (list (cons "style_status" (pcad:plot-style-status style enabled names known))
-        (cons "available_plot_styles" (if known (pcad:arr names)))))
+        (cons "available_plot_styles" (if known (pcad:arr names)))
+        (cons "settings_restored" (pcad:arr moved))))
 (defun pcad:layouts (/ doc out lo w h org)
   (setq doc (vla-get-ActiveDocument (vlax-get-acad-object)) out nil)
   (vlax-for lo (vla-get-Layouts doc)
@@ -501,9 +506,10 @@
   (if (vl-catch-all-error-p result) (pcad:fail (pcad:message result)) result))
 ;; PLOT_SETTINGS_RULE: the plot-style catalog read (RefreshPlotDeviceInfo) can reset a layout's paper
 ;; units, media, scale and placement to the device defaults; an A1 sheet drawn in mm at 1:1 then plots in
-;; inches as a near-blank page (field case 2026-12-05, 1979-byte PDFs reported ok). The settings are read
-;; before the refresh and every one that moved is put back before PlotToFile; a setting that will not
-;; return refuses PLOT_SETTINGS_NOT_RESTORED.
+;; inches as a near-blank page (field case 2026-12-05, 1979-byte PDFs reported ok). pcad:plot-style-check reads
+;; the settings before the refresh and puts back every one that moved, for every caller; a setting that will
+;; not return refuses PLOT_SETTINGS_NOT_RESTORED. Computed values are neither restored nor compared: the
+;; custom scale when a standard scale is used, the standard scale when it is not, the origin when centred.
 (defun pcad:plot-settings (lo / cn cd)
   (vla-GetCustomScale lo 'cn 'cd)
   (list (cons "media" (vla-get-CanonicalMediaName lo)) (cons "units" (vla-get-PaperUnits lo))
@@ -511,42 +517,60 @@
         (cons "custom" (list cn cd)) (cons "use_standard" (vla-get-UseStandardScale lo))
         (cons "standard" (vla-get-StandardScale lo)) (cons "center" (vla-get-CenterPlot lo))
         (cons "origin" (vlax-safearray->list (vlax-variant-value (vla-get-PlotOrigin lo))))))
-(defun pcad:plot-settings-put (lo saved / v moved)
-  (foreach k '("media" "units" "rotation" "type" "custom" "use_standard" "standard" "center" "origin")
+(defun pcad:plot-settings-keys (saved)
+  ;; restore order: media and units first, the scale flag before the scale it selects
+  (append '("media" "units" "rotation" "type" "use_standard")
+          (if (= (cdr (assoc "use_standard" saved)) :vlax-true) '("standard") '("custom"))
+          '("center")
+          (if (= (cdr (assoc "center" saved)) :vlax-false) '("origin"))))
+(defun pcad:plot-settings-pick (settings keys) (mapcar '(lambda (k) (assoc k settings)) keys))
+(defun pcad:plot-setting-put (lo k v)
+  (cond ((= k "media") (vla-put-CanonicalMediaName lo v))
+        ((= k "units") (vla-put-PaperUnits lo v))
+        ((= k "rotation") (vla-put-PlotRotation lo v))
+        ((= k "type") (vla-put-PlotType lo v))
+        ((= k "custom") (vla-SetCustomScale lo (car v) (cadr v)))
+        ((= k "use_standard") (vla-put-UseStandardScale lo v))
+        ((= k "standard") (vla-put-StandardScale lo v))
+        ((= k "center") (vla-put-CenterPlot lo v))
+        ((= k "origin") (vla-put-PlotOrigin lo (vlax-make-variant
+          (vlax-safearray-fill (vlax-make-safearray vlax-vbDouble '(0 . 1)) v))))))
+(defun pcad:plot-settings-put (lo saved / keys v moved)
+  (setq keys (pcad:plot-settings-keys saved))
+  (foreach k keys
     (setq v (cdr (assoc k saved)))
     (if (not (equal v (cdr (assoc k (pcad:plot-settings lo))) 1e-9))
-      (progn
-        (setq moved (cons k moved))
-        (cond ((= k "media") (vla-put-CanonicalMediaName lo v))
-              ((= k "units") (vla-put-PaperUnits lo v))
-              ((= k "rotation") (vla-put-PlotRotation lo v))
-              ((= k "type") (vla-put-PlotType lo v))
-              ((= k "custom") (vla-SetCustomScale lo (car v) (cadr v)))
-              ((= k "use_standard") (vla-put-UseStandardScale lo v))
-              ((= k "standard") (vla-put-StandardScale lo v))
-              ((= k "center") (vla-put-CenterPlot lo v))
-              ((= k "origin") (vla-put-PlotOrigin lo (vlax-make-variant
-                (vlax-safearray-fill (vlax-make-safearray vlax-vbDouble '(0 . 1)) v))))))))
-  (pcad:require (equal (pcad:plot-settings lo) saved 1e-9) "PLOT_SETTINGS_NOT_RESTORED")
+      (progn (setq moved (cons k moved))
+             (vl-catch-all-apply 'pcad:plot-setting-put (list lo k v)))))
+  (pcad:require (equal (pcad:plot-settings-pick (pcad:plot-settings lo) keys) (pcad:plot-settings-pick saved keys) 1e-9)
+    (strcat "PLOT_SETTINGS_NOT_RESTORED: " (pcad:join (reverse moved) " ")))
   (reverse moved))
-;; PLOT_EXTENTS_RULE: a paper-space layout plotted as its layout (PlotType acLayout) at 1:1 or a custom
-;; scale must hold its plottable content (entities other than viewports, on layers that are on, thawed and
-;; plottable) on the sheet in the layout's own paper units, within 2 %; otherwise it refuses
-;; PLOT_EXTENTS_OFF_SHEET before any PDF is written. Fit-to-paper and other standard scales are not checked
-;; ("extents_check":"skipped"). The plottable entity count is returned for the PDF check (revision.py).
-(defun pcad:plottable-layer-p (doc name / l)
-  (setq l (vla-Item (vla-get-Layers doc) name))
-  (and (= (vla-get-LayerOn l) :vlax-true) (= (vla-get-Freeze l) :vlax-false) (= (vla-get-Plottable l) :vlax-true)))
-(defun pcad:layout-content (doc lo / n p q mn mx)
+;; PLOT_PAPER_UNITS_RULE: a paper-space layout plotted as its layout (PlotType acLayout) at 1:1 or a custom
+;; scale is checked before any PDF is written. Its plottable content is every entity except viewports that is
+;; visible and on a layer that is on, thawed, plottable and not Defpoints. The check compares sizes, so the
+;; sheet margins and the plot origin do not matter:
+;;  - pass: the content box fits the sheet (2 % tolerance);
+;;  - refused PLOT_PAPER_UNITS_MISMATCH: the paper units are inches, the box fits the sheet only when read in
+;;    mm, and fewer than half the entities lie on the inch sheet. This is the field failure;
+;;  - overflow: any other content beyond the sheet. It is reported and the plot goes ahead.
+;; Model, fit-to-paper and other standard scales are not scanned ("skipped"). The plottable entity count
+;; feeds the PDF check (revision.py PLOT_RENDER_RULE).
+(defun pcad:layout-content (doc lo / n p q mn mx boxes cache name hit l)
   (setq n 0)
   (vlax-for o (vla-get-Block lo)
-    (if (and (/= (vla-get-ObjectName o) "AcDbViewport") (pcad:plottable-layer-p doc (vla-get-Layer o)))
+    (setq name (vla-get-Layer o) hit (assoc name cache))
+    (if (not hit)
+      (setq l (vla-Item (vla-get-Layers doc) name)
+            hit (cons name (and (/= (strcase name) "DEFPOINTS") (= (vla-get-LayerOn l) :vlax-true)
+                                (= (vla-get-Freeze l) :vlax-false) (= (vla-get-Plottable l) :vlax-true)))
+            cache (cons hit cache)))
+    (if (and (cdr hit) (/= (vla-get-ObjectName o) "AcDbViewport") (/= (vl-catch-all-apply 'vla-get-Visible (list o)) :vlax-false))
       (progn
         (setq n (1+ n) p nil q nil)
         (if (not (vl-catch-all-error-p (vl-catch-all-apply 'vla-GetBoundingBox (list o 'p 'q))))
-          (setq p (vlax-safearray->list p) q (vlax-safearray->list q)
+          (setq p (vlax-safearray->list p) q (vlax-safearray->list q) boxes (cons (list p q) boxes)
                 mn (if mn (mapcar 'min mn p) p) mx (if mx (mapcar 'max mx q) q))))))
-  (list n mn mx))
+  (list n mn mx boxes))
 (defun pcad:sheet-size (lo / w h cn cd k r s)
   ;; sheet width and height in layout drawing units, or nil when the scale is not checked
   (vla-GetPaperSize lo 'w 'h) (vla-GetCustomScale lo 'cn 'cd)
@@ -555,27 +579,33 @@
                 ((= (vla-get-StandardScale lo) 16) 1.0)))
   (if (member (vla-get-PlotRotation lo) '(1 3)) (setq s w w h h s))
   (if (and k r) (list (* (/ w k) r) (* (/ h k) r))))
-(defun pcad:extents-check (doc lo / content sheet mn mx tw th)
-  (setq content (pcad:layout-content doc lo))
-  (if (and (= (vla-get-ModelType lo) :vlax-false) (= (vla-get-PlotType lo) 5)
-           (setq sheet (pcad:sheet-size lo)) (cadr content))
+(defun pcad:box-fits (mn mx sheet f)
+  (and (<= (- (car mx) (car mn)) (* 1.02 f (car sheet))) (<= (- (cadr mx) (cadr mn)) (* 1.02 f (cadr sheet)))))
+(defun pcad:boxes-on-sheet (boxes sheet / tw th)
+  (setq tw (* 0.02 (car sheet)) th (* 0.02 (cadr sheet)))
+  (length (vl-remove-if-not '(lambda (b) (and (>= (car (car b)) (- tw)) (>= (cadr (car b)) (- th))
+    (<= (car (cadr b)) (+ (car sheet) tw)) (<= (cadr (cadr b)) (+ (cadr sheet) th)))) boxes)))
+(defun pcad:extents-check (doc lo / sheet content mn mx boxes)
+  (if (and (= (vla-get-ModelType lo) :vlax-false) (= (vla-get-PlotType lo) 5) (setq sheet (pcad:sheet-size lo)))
     (progn
-      (setq mn (cadr content) mx (caddr content) tw (* 0.02 (car sheet)) th (* 0.02 (cadr sheet)))
-      (pcad:require (and (>= (car mn) (- tw)) (>= (cadr mn) (- th))
-                         (<= (car mx) (+ (car sheet) tw)) (<= (cadr mx) (+ (cadr sheet) th)))
-        (strcat "PLOT_EXTENTS_OFF_SHEET: content " (rtos (car mn) 2 1) "," (rtos (cadr mn) 2 1) " to "
-                (rtos (car mx) 2 1) "," (rtos (cadr mx) 2 1) " against sheet " (rtos (car sheet) 2 1) " x "
-                (rtos (cadr sheet) 2 1) " (paper units " (itoa (vla-get-PaperUnits lo)) ")"))
-      (list (car content) "pass"))
-    (list (car content) "skipped")))
-(defun pcad:plot-work (expected layout path / doc lo result style-check status saved moved extents)
+      (setq content (pcad:layout-content doc lo) mn (cadr content) mx (caddr content) boxes (cadddr content))
+      (cond
+        ((not mn) (list (car content) "skipped"))
+        ((pcad:box-fits mn mx sheet 1.0) (list (car content) "pass"))
+        (T
+          (pcad:require (not (and (= (vla-get-PaperUnits lo) 0) (pcad:box-fits mn mx sheet 25.4)
+                                  (< (* 2 (pcad:boxes-on-sheet boxes sheet)) (length boxes))))
+            (strcat "PLOT_PAPER_UNITS_MISMATCH: content " (rtos (car mn) 2 1) "," (rtos (cadr mn) 2 1) " to "
+                    (rtos (car mx) 2 1) "," (rtos (cadr mx) 2 1) " fits the sheet " (rtos (car sheet) 2 1) " x "
+                    (rtos (cadr sheet) 2 1) " only in mm; the layout's paper units are inches"))
+          (list (car content) "overflow"))))
+    (list 0 "skipped")))
+(defun pcad:plot-work (expected layout path / doc lo result style-check status extents)
   (pcad:assert-doc expected)
   (pcad:require (not (findfile path)) "PLOT_OUTPUT_EXISTS")
   (setq doc (vla-get-ActiveDocument (vlax-get-acad-object)) lo (vla-Item (vla-get-Layouts doc) layout))
   (pcad:require (/= (vla-get-ConfigName lo) "None") "PLOT_DEVICE_REQUIRED")
-  (setq saved (pcad:plot-settings lo))
   (setq style-check (pcad:plot-style-check lo) status (cdr (assoc "style_status" style-check)))
-  (setq moved (pcad:plot-settings-put lo saved))
   (pcad:require (/= status "missing") "PLOT_STYLE_MISSING; run revision.preflight")
   (pcad:require (/= status "unverified") "PLOT_STYLE_UNVERIFIED; run revision.preflight")
   (setq extents (pcad:extents-check doc lo))
@@ -586,7 +616,7 @@
   (pcad:json (pcad:obj (list (cons "path" path) (cons "layout" layout) (cons "bytes" (vl-file-size path))
     (cons "device" (vla-get-ConfigName lo)) (cons "media" (vla-get-CanonicalMediaName lo))
     (cons "style" (vla-get-StyleSheet lo)) (cons "style_status" status)
-    (cons "paper_units" (vla-get-PaperUnits lo)) (cons "settings_restored" (pcad:arr moved))
+    (cons "paper_units" (vla-get-PaperUnits lo)) (assoc "settings_restored" style-check)
     (cons "plottable_entities" (car extents)) (cons "extents_check" (cadr extents))
     (cons "styles" (pcad:arr (pcad:text-styles))) (cons "rendering_verified" 'pcad-false)))))
 (defun pcad:plot (expected layout path / bg tab result)

@@ -98,7 +98,7 @@
 ;;; PLOT_SETTINGS_RULE / PLOT_EXTENTS_RULE (field case 2026-12-05: mm sheets plotted blank in inches).
 ;;; A disposable paper layout drawn in mm: inch paper units refuse PLOT_EXTENTS_OFF_SHEET with no PDF and
 ;;; leave the layout's settings as they were; mm paper units plot, and survive the device refresh.
-(defun pcad-test:plot-units (path / doc lo media w h reply)
+(defun pcad-test:plot-units (path / doc lo media w h reply before moved)
   (setq pcad-test:passed nil doc (vla-get-ActiveDocument (vlax-get-acad-object)))
   (pcad:require (not (findfile path)) "TEST_OUTPUT_MUST_BE_NEW")
   (pcad:require (not (vl-catch-all-error-p (vl-catch-all-apply 'vla-Add (list (vla-get-Layouts doc) "MCP-PLOT-UNITS-TEST"))))
@@ -115,10 +115,20 @@
   (vla-GetPaperSize lo 'w 'h)
   (vla-AddLine (vla-get-Block lo) (vlax-3d-point (list 10.0 10.0 0.0)) (vlax-3d-point (list (- w 10.0) (- h 10.0) 0.0)))
   (vla-AddText (vla-get-Block lo) "PLOT UNITS TEST ONLY" (vlax-3d-point '(20.0 20.0 0.0)) 5.0)
+  ;; PLOT_SETTINGS_RULE: a moved setting is put back, and the read-only callers leave the layout as it was
+  (setq before (pcad:plot-settings lo))
+  (vla-put-PaperUnits lo 0) (vla-put-PlotRotation lo 1) (vla-put-StandardScale lo 0)
+  (setq moved (pcad:plot-settings-put lo before))
+  (pcad-test:check (and (member "units" moved) (member "rotation" moved) (member "standard" moved)) "moved settings are named")
+  (pcad-test:check (equal (pcad:plot-settings lo) before 1e-9) "moved settings are put back")
+  (pcad:run 'pcad:resource-preflight (list (pcad:fullpath)))
+  (pcad-test:check (equal (pcad:plot-settings lo) before 1e-9) "preflight leaves the layout's plot settings")
+  (pcad:run 'pcad:inventory nil)
+  (pcad-test:check (equal (pcad:plot-settings lo) before 1e-9) "inventory leaves the layout's plot settings")
   (vla-put-PaperUnits lo 0)
   (setq reply (pcad:run 'pcad:plot (list (pcad:fullpath) "MCP-PLOT-UNITS-TEST" path)))
-  (pcad-test:check (vl-string-search "PLOT_EXTENTS_OFF_SHEET" reply) "mm content on an inch sheet is refused")
-  (pcad-test:check (not (findfile path)) "off-sheet refusal writes no PDF")
+  (pcad-test:check (vl-string-search "PLOT_PAPER_UNITS_MISMATCH" reply) "mm content on an inch sheet is refused")
+  (pcad-test:check (not (findfile path)) "units refusal writes no PDF")
   (pcad-test:check (= (vla-get-PaperUnits lo) 0) "refusal leaves the layout's paper units")
   (vla-put-PaperUnits lo 1)
   (setq reply (pcad:run 'pcad:plot (list (pcad:fullpath) "MCP-PLOT-UNITS-TEST" path)))
