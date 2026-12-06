@@ -118,8 +118,8 @@
   (vla-AddText (vla-get-Block lo) "PLOT UNITS TEST ONLY" (vlax-3d-point '(20.0 20.0 0.0)) 5.0)
   ;; PLOT_SETTINGS_RULE: a moved setting is put back, and the read-only callers leave the layout as it was
   (setq before (pcad:plot-settings lo))
-  (pcad-test:check (not (or (member "center" (pcad:plot-settings-keys before)) (member "origin" (pcad:plot-settings-keys before))))
-    "a layout-type sheet restores neither centring nor origin")
+  (pcad-test:check (and (not (member "center" (pcad:plot-settings-keys before))) (member "origin" (pcad:plot-settings-keys before)))
+    "a layout-type sheet restores its origin but not its centring")
   (vla-put-PaperUnits lo 0) (vla-put-PlotRotation lo 1) (vla-put-StandardScale lo 0)
   (setq moved (pcad:plot-settings-put lo before))
   (pcad-test:check (and (member "units" moved) (member "rotation" moved) (member "standard" moved)) "moved settings are named")
