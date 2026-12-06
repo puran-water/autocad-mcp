@@ -80,8 +80,21 @@ plot-style catalog, not `findfile` (plot-style search paths can differ). Missing
 styles fail with `PLOT_STYLE_MISSING`; a catalog that cannot be queried fails with
 `PLOT_STYLE_UNVERIFIED`. Neither case creates an output. Restore the resource or
 deliberately change the layout setting before retrying. Disabled/unassigned styles
-do not block. The receipt includes font evidence and `rendering_verified: false`;
-a nonempty PDF is not proof of correct fonts, lineweights or glyphs.
+do not block. The receipt includes font evidence.
+
+The catalog refresh can reset a layout's paper units, media, scale and placement to
+the device defaults (field case 2026-12-05: an A1 mm sheet plotted in inches, one
+line on the page, reported ok). `plot` reads those settings before the refresh and
+puts back any that moved (`settings_restored`); one that will not return fails
+`PLOT_SETTINGS_NOT_RESTORED` (PLOT_SETTINGS_RULE). A paper layout plotted as its
+layout at 1:1 or a custom scale must hold its plottable content on the sheet in its
+own paper units, within 2 %, or it fails `PLOT_EXTENTS_OFF_SHEET` with no PDF
+(PLOT_EXTENTS_RULE; other scales report `extents_check: skipped`). After plotting,
+the PDF must draw at least one path, text or image operator per plottable entity
+(one when extents were not checked) or the call fails `PLOT_OUTPUT_BLANK` with the
+counts and leaves the PDF for inspection (PLOT_RENDER_RULE). `rendering_verified` is
+true only on that pass; it means the sheet drew, not that fonts, lineweights or
+glyphs are correct.
 
 `layer.create` leaves an existing layer unchanged, even if color/linetype arguments
 are supplied, and returns `created: false, existed: true`. Use `layer.set_properties`

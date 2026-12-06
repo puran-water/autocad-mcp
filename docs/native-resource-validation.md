@@ -16,6 +16,11 @@ creates test geometry and simulates a missing CTB by editing the disposable
 layout's DXF record. No installed resource is deleted or changed. It verifies
 refusal without output, successful plotting with `monochrome.ctb`, state restoration
 and existing-output refusal. Never run it on an issued or user-owned drawing.
+`pcad-test:plot-units` (same file, disposable drawing) adds a paper layout drawn in mm:
+inch paper units refuse `PLOT_EXTENTS_OFF_SHEET` with no PDF and unchanged settings;
+mm units plot, keep their units across the device refresh and report the plottable
+entity count (7 checks). A release qualification also requires `rendering_verified:
+true` on every layout it plots.
 
 Validation on Windows x64 / AutoCAD LT 2025:
 

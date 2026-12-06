@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import re
+import zlib
 from pathlib import Path
 
 from autocad_mcp.backends.base import CommandResult
@@ -327,6 +328,55 @@ def unpack(result):
     return CommandResult(ok=True, payload=payload, receipt=result.receipt)
 
 
+PLOT_RENDER_RULE = (
+    "A plot is reported ok only when its PDF draws: the content streams (Flate-decoded where compressed, string "
+    "literals removed) must hold at least one path, text, image or shading operator per plottable entity of the "
+    "layout when the layout's extents were checked (extents_check pass), and at least one otherwise. Fewer "
+    "refuses PLOT_OUTPUT_BLANK with the counts; a PDF that cannot be read refuses PLOT_OUTPUT_UNREADABLE. The "
+    "PDF is left in place for inspection. rendering_verified is true only on a pass."
+)
+DRAW_OPERATORS = frozenset({b"m", b"re", b"Tj", b"TJ", b"'", b'"', b"Do", b"sh", b"BI"})
+_STREAM = re.compile(rb"stream\r?\n(.*?)endstream", re.S)
+_STRING = re.compile(rb"\((?:\\.|[^\\()])*\)", re.S)
+_TOKEN = re.compile(rb"[^\s()<>\[\]{}/%]+")
+
+
+def pdf_draw_operators(data: bytes) -> int:
+    """Count drawing operators in a PDF's content streams (PLOT_RENDER_RULE)."""
+    count = 0
+    for match in _STREAM.finditer(data):
+        body = match.group(1)
+        try:  # decompressobj keeps the end-of-line before endstream as unused data
+            body = zlib.decompressobj().decompress(body)
+        except zlib.error:
+            pass
+        body = _STRING.sub(b" ", body)
+        count += sum(1 for tok in _TOKEN.findall(body) if tok in DRAW_OPERATORS)
+    return count
+
+
+def plot_render_check(result):
+    """Apply PLOT_RENDER_RULE to a successful plot result."""
+    payload = dict(result.payload)
+    need = 1
+    if payload.get("extents_check") == "pass":
+        need = max(1, int(payload.get("plottable_entities") or 0))
+    try:
+        found = pdf_draw_operators(Path(payload["path"]).read_bytes())
+    except (OSError, KeyError, TypeError) as exc:
+        payload["rendering_verified"] = False
+        return CommandResult(ok=False, error=f"PLOT_OUTPUT_UNREADABLE: {exc}", payload=payload, receipt=result.receipt)
+    payload.update(draw_operators=found, draw_operators_required=need, rendering_verified=found >= need)
+    if found < need:
+        return CommandResult(
+            ok=False,
+            error=f"PLOT_OUTPUT_BLANK: {found} drawing operators for {need} plottable entities; "
+            f"check the layout's paper units, media and scale (PDF left at {payload.get('path')})",
+            payload=payload, receipt=result.receipt,
+        )
+    return CommandResult(ok=True, payload=payload, receipt=result.receipt)
+
+
 async def execute(backend, operation, data):
     if backend.name != "file_ipc":
         return CommandResult(ok=False, error="NATIVE_BACKEND_REQUIRED")
@@ -337,7 +387,10 @@ async def execute(backend, operation, data):
     if operation == 'save' and getattr(backend, '_transport', None) == 'worker':
         return await backend.worker_transition('save', data.get('path'),
             file_format=data.get('format'), expected_drawing=data['drawing'])
-    return unpack(await backend.execute_lisp(compile_call(operation, data)))
+    result = unpack(await backend.execute_lisp(compile_call(operation, data)))
+    if operation == "plot" and result.ok and isinstance(result.payload, dict):
+        return plot_render_check(result)
+    return result
 
 
 def main():
