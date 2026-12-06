@@ -16,6 +16,14 @@ creates test geometry and simulates a missing CTB by editing the disposable
 layout's DXF record. No installed resource is deleted or changed. It verifies
 refusal without output, successful plotting with `monochrome.ctb`, state restoration
 and existing-output refusal. Never run it on an issued or user-owned drawing.
+`pcad-test:plot-units` (same file, disposable drawing) adds a paper layout drawn in mm.
+It moves the units, rotation and scale and checks that the restore names and returns
+them, and that preflight and inventory leave the layout's settings unchanged. Inch paper
+units then refuse `PLOT_PAPER_UNITS_MISMATCH` with no PDF and unchanged settings; mm
+units plot, keep their units across the device refresh and report the plottable entity
+count (11 checks). The LISP test calls `pcad:plot` directly, so a release qualification
+also plots through `revision.execute` and requires `rendering_verified: true` (the PDF
+check) on every layout it plots.
 
 Validation on Windows x64 / AutoCAD LT 2025:
 

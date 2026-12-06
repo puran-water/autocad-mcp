@@ -80,8 +80,34 @@ plot-style catalog, not `findfile` (plot-style search paths can differ). Missing
 styles fail with `PLOT_STYLE_MISSING`; a catalog that cannot be queried fails with
 `PLOT_STYLE_UNVERIFIED`. Neither case creates an output. Restore the resource or
 deliberately change the layout setting before retrying. Disabled/unassigned styles
-do not block. The receipt includes font evidence and `rendering_verified: false`;
-a nonempty PDF is not proof of correct fonts, lineweights or glyphs.
+do not block. The receipt includes font evidence.
+
+The catalog refresh can reset a layout's paper units, media, scale and placement to
+the device defaults (field case 2026-12-05: an A1 mm sheet plotted in inches, one
+line on the page, reported ok). Every caller of the catalog read (`plot`, `preflight`,
+inventory, export) reads those settings before the refresh and puts back any that
+moved (`settings_restored`). Computed values are not restored: the custom scale under
+a standard scale, the standard scale under a custom one, the origin of a centred plot.
+A setting that will not return fails `PLOT_SETTINGS_NOT_RESTORED: <keys>`
+(PLOT_SETTINGS_RULE).
+
+Before plotting a paper layout as its layout at 1:1 or a custom scale, `plot` sizes its
+plottable content: visible entities other than viewports on layers that are on, thawed,
+plottable and not Defpoints. Content that fits the sheet reports `extents_check: pass`.
+Inch paper units on content that fits the sheet only in mm, with fewer than half the
+entities on the inch sheet, fail `PLOT_PAPER_UNITS_MISMATCH` with no PDF. Any other
+overflow (notes beside the sheet, a title block at the paper edge) reports
+`overflow` and plots. Model, fit-to-paper and other scales report `skipped` without a
+scan (PLOT_PAPER_UNITS_RULE).
+
+After plotting, the PDF's page content and form XObjects are decoded (Flate, ASCII85,
+ASCIIHex) and their paint, text-showing, `Do`, `sh` and `BI` operators counted; clip
+paths, strings, comments and inline image data do not count. A `pass` layout needs a
+quarter of its plottable entities, any other plot one. Fewer fails `PLOT_OUTPUT_BLANK`
+with the counts and the PDF is renamed `*.blank.pdf` (`blank_path`), so no blank file
+stays at the deliverable path (PLOT_RENDER_RULE). The field blank counted 1; the good
+PID sheets 16,594 to 26,098. `rendering_verified` is true only on that pass; it means
+the sheet drew, not that fonts, lineweights or glyphs are correct.
 
 `layer.create` leaves an existing layer unchanged, even if color/linetype arguments
 are supplied, and returns `created: false, existed: true`. Use `layer.set_properties`
