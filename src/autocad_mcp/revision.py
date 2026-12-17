@@ -383,22 +383,25 @@ def _skip_string(body: bytes, pos: int) -> int:
 
 
 def _content_operators(body: bytes) -> int:
-    count, pos, end = 0, 0, len(body)
-    while pos < end:
-        if body[pos] == 0x28:
-            pos = _skip_string(body, pos)
+    # Mark operator initials and opaque token openers so one byte search can
+    # skip coordinates and path construction commands at their original offsets.
+    initials = b"(%/<BSFbsfTD'\""
+    markers = body.translate(bytes.maketrans(initials, b"(" * len(initials)))
+    boundaries = b" \t\r\n\v\f()<>[]{}/%"
+    count = pos = 0
+    while (start := markers.find(b"(", pos)) != -1:
+        if body[start] == 0x28:
+            pos = _skip_string(body, start)
             continue
-        match = _LEX.match(body, pos)
-        if not match:
-            pos += 1
-            continue
-        token, pos = match.group(), match.end()
-        if token in DRAW_OPERATORS:
-            count += 1
-            if token == b"BI":  # inline image: skip its binary data up to EI
-                start = body.find(b"ID", pos)
-                stop = _INLINE_END.search(body, start + 3) if start != -1 else None
-                pos = stop.end() if stop else end
+        token = _LEX.match(body, start)
+        pos = token.end() if token else start + 1
+        if pos - start <= 2 and (start == 0 or body[start - 1] in boundaries):
+            operator = body[start:pos]
+            count += operator in DRAW_OPERATORS
+            if operator == b"BI":
+                data = body.find(b"ID", pos)
+                terminator = _INLINE_END.search(body, data + 3) if data != -1 else None
+                pos = terminator.end() if terminator else len(body)
     return count
 
 
