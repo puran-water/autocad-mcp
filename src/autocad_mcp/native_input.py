@@ -30,6 +30,32 @@ def post_expression(hwnd: int, expression: str, gui=None, process=None) -> dict:
 
     # Resolve for every expression; drawing/application switches can invalidate handles.
     gui.EnumChildWindows(hwnd, collect, None)
+    if not targets:
+        # Full (non-LT) AutoCAD takes keystrokes in its command-line control (class
+        # AcEdCommandLine, issue #2, from #12 by @laytonluo): docked it is a descendant
+        # of the frame, floating it sits under another window of the same process.
+        def command_line(child, _):
+            if (
+                gui.GetClassName(child) == "AcEdCommandLine"
+                and gui.IsWindowVisible(child)
+                and gui.IsWindowEnabled(child)
+                and process.GetWindowThreadProcessId(child)[1] == pid
+            ):
+                targets.append(child)
+            return True
+
+        gui.EnumChildWindows(hwnd, command_line, None)
+        if not targets:
+            owned = []
+
+            def same_process(window, _):
+                if window != hwnd and process.GetWindowThreadProcessId(window)[1] == pid:
+                    owned.append(window)
+                return True
+
+            gui.EnumWindows(same_process, None)
+            for window in owned:
+                gui.EnumChildWindows(window, command_line, None)
     if len(targets) != 1:
         raise RuntimeError("AUTOCAD_COMMAND_TARGET_AMBIGUOUS")
     target = targets[0]

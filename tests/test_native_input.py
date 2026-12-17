@@ -84,3 +84,37 @@ def test_target_process_identity_required():
     with pytest.raises(RuntimeError, match="AMBIGUOUS"):
         post_expression(10, "(ping)", gui, wrong)
     assert not gui.posts
+
+
+class FullAutoCAD(Windows):
+    """Full AutoCAD: no MDIClient child; the command line is an AcEdCommandLine descendant."""
+
+    def __init__(self, floating=False):
+        super().__init__()
+        self.target, self.floating = 50, floating
+
+    def IsWindow(self, h):
+        return h in (10, 60, self.target)
+
+    def GetWindowText(self, h):
+        return "Autodesk AutoCAD 2024 - [test.dwg]"
+
+    def GetClassName(self, h):
+        return {self.target: "AcEdCommandLine", 45: "AfxFrameOrView140u"}.get(h, "AfxControlBar")
+
+    def EnumChildWindows(self, h, fn, data):
+        kids = {10: [45] + ([] if self.floating else [self.target]), 60: [self.target] if self.floating else []}
+        for k in kids.get(h, []):
+            fn(k, data)
+
+    def EnumWindows(self, fn, data):
+        for h in [10, 60] + self.dialogs:
+            fn(h, data)
+
+
+@pytest.mark.parametrize("floating", [False, True])
+def test_full_autocad_command_line_is_the_target(floating):
+    gui = FullAutoCAD(floating)
+    sent = post_expression(10, "(ping)", gui, PROC)
+    assert sent["target"] == 50
+    assert [p[0] for p in gui.posts] == [50] * 7
