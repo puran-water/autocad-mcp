@@ -2,20 +2,22 @@
 
 ## PuranOS role and current scope
 
-This is an active drawing-automation integration used alongside the PuranOS engineering workflow. AutoCAD LT and headless DXF are distinct backends with the platform requirements below. The current guarded revision helpers operate on an explicitly identified working drawing; engineering basis, canonical equipment records and release decisions live in the wider workflow.
+This is an active drawing-automation integration used alongside the PuranOS engineering workflow. It drives AutoCAD LT 2024+ and full AutoCAD on Windows, or writes DXF headlessly on any platform; the backends have the platform requirements below. The current guarded revision helpers operate on an explicitly identified working drawing; engineering basis, canonical equipment records and release decisions live in the wider workflow.
 
-[Sizing-to-balance, proposals and BEPs](https://github.com/puran-water/PuranOS-public/blob/main/docs/workflows.md) produce the engineering basis. [PuranOS Studio](https://github.com/puran-water/PuranOS-public/blob/main/docs/studio.md) presents retained review publications. Neither a successful CAD command nor a screenshot approves a design. This repository is maintained separately from the six-server public calculation mirror.
+[Plant balances, proposals and front-end engineering packages](https://github.com/puran-water/PuranOS-public/blob/main/docs/workflows.md) produce the engineering basis. [PuranOS Studio](https://github.com/puran-water/PuranOS-public/blob/main/docs/studio.md) presents retained review publications. Neither a successful CAD command nor a screenshot approves a design. This repository is maintained separately from the six-server public calculation mirror.
 
-Built by [Puran Water](https://puranwater.com/) · [Discuss engineering or a drawing workflow](https://puranwater.com/contact/).
+Built by [Puran Water](https://puranwater.com/) · [Discuss engineering or a drawing workflow](https://puranwater.com/#contact).
+
+Contributions are welcome: open an issue or a pull request.
 
 
-MCP server for AutoCAD LT automation and headless DXF generation.
+MCP server for AutoCAD automation and headless DXF generation.
 
 Two backends, one API:
 
 | Backend | Runtime | Requires AutoCAD? | Screenshot |
 |---------|---------|-------------------|------------|
-| **File IPC** | Windows Python | Yes — AutoCAD LT 2024+ (Windows) | Win32 PrintWindow |
+| **File IPC** | Windows Python | Yes — AutoCAD LT 2024+ or full AutoCAD (Windows) | Win32 PrintWindow |
 | **ezdxf** | Any platform | No (headless) | matplotlib render |
 
 The server exposes **8 consolidated tools** (`drawing`, `entity`, `layer`, `block`, `annotation`, `pid`, `view`, `system`) over the MCP stdio transport. An MCP client (Claude Desktop, Claude Code, etc.) connects and drives AutoCAD through natural-language requests.
@@ -24,6 +26,7 @@ The server exposes **8 consolidated tools** (`drawing`, `entity`, `layer`, `bloc
 
 - **Windows 10/11** (the File IPC backend uses Win32 APIs for focus-free window messaging)
 - **AutoCAD LT 2024 or newer** — AutoLISP support was added in LT 2024 for Windows. AutoCAD LT for Mac exists but does **not** support AutoLISP.
+- **Or full AutoCAD (Windows)** — File IPC sends input to full AutoCAD's command line, docked or floating (since December 2026). The native qualification runs used AutoCAD LT 2027; full AutoCAD has not yet had a field run, so please report what you find.
 - **Python 3.10+** (Windows native — not WSL Python)
 - **uv** package manager ([install guide](https://docs.astral.sh/uv/getting-started/installation/))
 
