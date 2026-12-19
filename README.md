@@ -6,7 +6,7 @@ This is an active drawing-automation integration used alongside the PuranOS engi
 
 [Plant balances, proposals and front-end engineering packages](https://github.com/puran-water/PuranOS-public/blob/main/docs/workflows.md) produce the engineering basis. [PuranOS Studio](https://github.com/puran-water/PuranOS-public/blob/main/docs/studio.md) presents retained review publications. Neither a successful CAD command nor a screenshot approves a design. This repository is maintained separately from the six-server public calculation mirror.
 
-Built by [Puran Water](https://puranwater.com/) · [Discuss engineering or a drawing workflow](https://puranwater.com/#contact).
+Built by [Puran Water](https://puranwater.com/); the headless backend uses [ezdxf](https://github.com/mozman/ezdxf) by Manfred Moitzi · [Discuss engineering or a drawing workflow](https://puranwater.com/#contact).
 
 Contributions are welcome: open an issue or a pull request.
 
